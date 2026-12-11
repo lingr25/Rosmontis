@@ -426,6 +426,7 @@ class ServerRuntime {
             ...(loginState?.error_message
               ? { login_error_message: loginState.error_message }
               : {}),
+            ...(loginState?.kicked_info ? { login_kicked_info: loginState.kicked_info } : {}),
           }
         : {}),
       ...(!livenessOk ? { liveness_ok: false } : {}),

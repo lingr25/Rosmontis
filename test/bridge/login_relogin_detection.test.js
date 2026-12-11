@@ -9,6 +9,10 @@ const {
   extractQqErrorCodeFromText,
   extractLoginErrorInfo,
   extractPromptFromRendererText,
+  extractKickedOfflineInfo,
+  formatKickedOfflineDetails,
+  isMethodUnavailableError,
+  selectQuickLoginCommands,
 } = require("../../src/core/login_recovery");
 const { DEFAULT_REGISTERED_EVENTS } = require("../../src/bridge_renderer");
 
@@ -280,4 +284,200 @@ test("tryAutoQuickLogin captures non-zero quickLoginWithUin error and falls back
     { state: 1 },
   ]);
   assert.equal(bridge.inboundPipeline.getLoginState().relogin_required, false);
+});
+
+test("onKickedOffLine preserves structured KickedInfo fields in logs, /ready, get_status, bot_offline notice, and AnomalyRecorder", async () => {
+  const warnLogs = [];
+  const emittedEvents = [];
+  const bridge = new NtqqOneBotBridge({
+    online: true,
+    selfUin: "10001",
+    selfUid: "u_self",
+    selfNickname: "Bot",
+    config: {
+      httpServers: [{ host: "127.0.0.1", port: 0, accessToken: "tok" }],
+      wsServers: [],
+      wsClients: [],
+      httpClients: [],
+      quietLogs: true,
+      recordAnomalies: true,
+      persistAnomalies: false,
+    },
+    ntApi: {
+      invoke: async () => ({ result: 0 }),
+    },
+  });
+  bridge.logger = {
+    info: () => {},
+    warn: (msg) => warnLogs.push(String(msg || "")),
+    error: () => {},
+    debug: () => {},
+  };
+  const origDispatch = bridge.inboundPipeline._dispatchInboundEvent.bind(bridge.inboundPipeline);
+  bridge.inboundPipeline._dispatchInboundEvent = (ev) => {
+    emittedEvents.push(ev);
+    return origDispatch(ev);
+  };
+
+  try {
+    await bridge.startServers();
+    const port = bridge.serverRuntime._httpServers[0].address().port;
+    const authHeaders = { Authorization: "Bearer tok" };
+
+    const kickedPayload = {
+      appId: 537234567,
+      instanceId: 2,
+      sameDevice: false,
+      kickedType: 1,
+      securityKickedType: 3,
+      tipsTitle: "",
+      tipsDesc: "",
+      secretToken: "should-be-scrubbed",
+      uin: "3904429615",
+    };
+
+    const parsedInfo = extractKickedOfflineInfo(kickedPayload);
+    assert.deepEqual(parsedInfo, {
+      kicked_type: 1,
+      security_kicked_type: 3,
+      same_device: false,
+      app_id: 537234567,
+      instance_id: 2,
+    });
+    assert.equal(
+      formatKickedOfflineDetails(parsedInfo),
+      "kickedType=1, securityKickedType=3, sameDevice=false, appId=537234567, instanceId=2"
+    );
+
+    await bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onKickedOffLine", [
+      kickedPayload,
+    ]);
+
+    assert.equal(bridge.online, false);
+    assert.ok(
+      warnLogs.some(
+        (line) =>
+          line.includes("kickedType=1") &&
+          line.includes("securityKickedType=3") &&
+          line.includes("sameDevice=false") &&
+          line.includes("appId=537234567")
+      ),
+      `Expected WARN log with structured kicked details, got: ${JSON.stringify(warnLogs)}`
+    );
+
+    const readyRes = await httpRequest({ port, path: "/ready", headers: authHeaders });
+    assert.equal(readyRes.statusCode, 503);
+    assert.equal(readyRes.json.relogin_required, true);
+    assert.equal(readyRes.json.login_reason, "kicked_offline");
+    assert.deepEqual(readyRes.json.login_kicked_info, {
+      kicked_type: 1,
+      security_kicked_type: 3,
+      same_device: false,
+      app_id: 537234567,
+      instance_id: 2,
+    });
+
+    const statusRes = await bridge.handleOneBotAction("get_status", {});
+    assert.deepEqual(statusRes.data.bridge.login.kicked_info, readyRes.json.login_kicked_info);
+
+    const offlineNotice = emittedEvents.find(
+      (ev) => ev && ev.post_type === "notice" && ev.notice_type === "bot_offline"
+    );
+    assert.ok(offlineNotice, "Expected bot_offline notice to be emitted");
+    assert.equal(offlineNotice.kicked_type, 1);
+    assert.equal(offlineNotice.security_kicked_type, 3);
+    assert.equal(offlineNotice.same_device, false);
+    assert.equal(offlineNotice.app_id, 537234567);
+    assert.equal(offlineNotice.instance_id, 2);
+
+    const anomRes = await bridge.handleOneBotAction("get_bridge_anomalies", {
+      include_payloads: true,
+    });
+    assert.equal(anomRes.retcode, 0);
+    const kickedAnom = anomRes.data.recent.find((r) => r.kind === "kicked_offline");
+    assert.ok(kickedAnom, "Expected kicked_offline anomaly record");
+    assert.equal(kickedAnom.eventName, "onKickedOffLine");
+    assert.equal(kickedAnom.sanitizedPayload.kickedType, 1);
+    assert.equal(kickedAnom.sanitizedPayload.securityKickedType, 3);
+    assert.equal(kickedAnom.sanitizedPayload.sameDevice, false);
+    assert.equal(kickedAnom.sanitizedPayload.appId, 537234567);
+    const serialized = JSON.stringify(kickedAnom);
+    assert.ok(!serialized.includes("should-be-scrubbed"));
+    assert.ok(!serialized.includes("3904429615"));
+  } finally {
+    await bridge.stopServers();
+  }
+});
+
+test("tryAutoQuickLogin skips absent kernel methods and does not leak raw TypeError: undefined is not a function", async () => {
+  assert.equal(isMethodUnavailableError(new TypeError("undefined is not a function")), true);
+  assert.equal(isMethodUnavailableError(new Error("quick login rejected")), false);
+
+  const concreteHost = {
+    capturedServices: {
+      wrapperSession: {
+        getLoginService: () => ({
+          quickLoginWithUin: async () => ({ result: 0 }),
+        }),
+      },
+    },
+  };
+  assert.deepEqual(selectQuickLoginCommands(concreteHost), [
+    "nodeIKernelLoginService/quickLoginWithUin",
+  ]);
+
+  const emptyLoginHost = {
+    capturedServices: {
+      wrapperSession: {
+        getLoginService: () => ({}),
+      },
+    },
+  };
+  assert.deepEqual(selectQuickLoginCommands(emptyLoginHost), []);
+
+  const warnLogs = [];
+  const calledCmds = [];
+  const bridge = new NtqqOneBotBridge({
+    online: false,
+    selfUin: "10001",
+    config: { quietLogs: true },
+    rendererExecute: async (cmd) => {
+      calledCmds.push(cmd);
+      if (cmd === "nodeIKernelLoginService/getLoginList") {
+        return {
+          LocalLoginInfoList: [
+            { uin: "10001", uid: "u_10001", nickName: "Bot", isQuickLogin: true, isAutoLogin: true },
+          ],
+        };
+      }
+      if (
+        cmd === "nodeIKernelLoginService/quickLoginWithUin" ||
+        cmd === "nodeIKernelLoginService/quickLogin"
+      ) {
+        throw new TypeError("undefined is not a function");
+      }
+      return { result: 0 };
+    },
+  });
+  bridge.logger = {
+    info: () => {},
+    warn: (msg) => warnLogs.push(String(msg || "")),
+    error: () => {},
+    debug: () => {},
+  };
+
+  const res = await bridge.inboundPipeline._tryAutoQuickLogin({
+    force: true,
+    webContents: {
+      isDestroyed: () => false,
+      getURL: () => "app://./renderer/index.html#/login",
+      executeJavaScript: async () => false,
+    },
+  });
+
+  assert.equal(res.triggered, false);
+  assert.equal(res.login_state.relogin_required, true);
+  assert.equal(res.login_state.reason, "quick_login_unavailable");
+  assert.ok(!String(res.login_state.error_message || "").includes("is not a function"));
+  assert.ok(warnLogs.every((line) => !line.includes("is not a function")));
 });

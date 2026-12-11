@@ -17,7 +17,7 @@ const DEFAULT_MAX_ANOMALIES = 20;
 const DEFAULT_DEDUPE_WINDOW_MS = 60000;
 
 const ENUM_NUMERIC_KEY_RE =
-  /(?:type|subtype|chattype|msgtype|busiid|result|code|role|sex|status|flag|option|scene|version|level|count|len|size|width|height|duration)$/i;
+  /(?:type|subtype|chattype|msgtype|busiid|appid|instanceid|result|code|role|sex|status|flag|option|scene|version|level|count|len|size|width|height|duration)$/i;
 const UIN_KEY_RE = /(?:uin|user_id|self_id|operator_id|sender_id|target_id|qq)$/i;
 const GROUP_KEY_RE = /(?:group_id|groupcode|discussid|guild_id|guildid|channel_id)$/i;
 const UID_KEY_RE = /(?:uid|ntuid|uidstr|uid_str\d*)$/i;

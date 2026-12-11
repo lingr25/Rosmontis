@@ -69,7 +69,7 @@ if [[ "${NOFILE_SOFT}" == "unlimited" ]] || [[ "${NOFILE_SOFT}" -gt 65536 ]] 2>/
 fi
 
 DATA_DIR="${ROSMONTIS_DATA_DIR:-/app/data}"
-mkdir -p "${DATA_DIR}/config"
+mkdir -p "${DATA_DIR}/config" /var/lib/dbus
 if [[ ! -s "${DATA_DIR}/config/machine-id" ]]; then
   if [[ -s /etc/machine-id ]]; then
     cp -f /etc/machine-id "${DATA_DIR}/config/machine-id"
@@ -78,6 +78,7 @@ if [[ ! -s "${DATA_DIR}/config/machine-id" ]]; then
   fi
 fi
 ln -sf "${DATA_DIR}/config/machine-id" /etc/machine-id 2>/dev/null || true
+ln -sf "${DATA_DIR}/config/machine-id" /var/lib/dbus/machine-id 2>/dev/null || true
 
 if [[ "${ROSMONTIS_BLOCK_HOT_UPDATE:-1}" == "1" ]]; then
   if ! grep -q 'qqpatch\.gtimg\.cn' /etc/hosts 2>/dev/null; then

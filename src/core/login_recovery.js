@@ -12,9 +12,11 @@
 
 const { formatNoticeEvent } = require("../bridge_onebot");
 const { pickPositiveUin, normalizeLoginIdentity } = require("./nt_normalizer");
+const { hasKernelMethod } = require("./capability_probe");
 
 /** @typedef {import("../types").InvokeNtFn} InvokeNtFn */
 /** @typedef {import("../types").NormalizedLoginIdentity} NormalizedLoginIdentity */
+/** @typedef {import("../types").KickedOfflineInfo} KickedOfflineInfo */
 /** @typedef {import("../types").LoginErrorInfo} LoginErrorInfo */
 /** @typedef {import("../types").LoginStateSnapshot} LoginStateSnapshot */
 
@@ -27,6 +29,7 @@ const { pickPositiveUin, normalizeLoginIdentity } = require("./nt_normalizer");
  * @property {string} selfNickname
  * @property {string} lastQrCodeBase64
  * @property {any} activeWebContents
+ * @property {import("../types").CapturedServices} [capturedServices]
  * @property {Set<(qrBase64: string) => void>} _qrCodeWaiters
  * @property {number} _autoQuickLoginAttempts
  * @property {number} _lastAutoQuickLoginAt
@@ -37,6 +40,7 @@ const { pickPositiveUin, normalizeLoginIdentity } = require("./nt_normalizer");
  * @property {(ev: any) => void} _dispatchInboundEvent
  * @property {(wc: any) => boolean} _isWebContentsAlive
  * @property {(url: any) => boolean} _isTrustedRendererUrl
+ * @property {() => InstanceType<typeof import("./anomaly_recorder").AnomalyRecorder>} [_ensureAnomalyRecorder]
  */
 
 const LOGIN_KERNEL_EVENTS = Object.freeze(
@@ -193,14 +197,181 @@ function selectQuickLoginAccount(list, preferredUin = "") {
 }
 
 /**
+ * Extracts structured NTQQ `KickedInfo` fields from an `onKickedOffLine` payload so
+ * logs, `/ready`, `bot_offline` notices, and `AnomalyRecorder` can distinguish
+ * multi-device kicks (`sameDevice`, `appId`) from security/server invalidations
+ * (`kickedType`, `securityKickedType`).
+ *
+ * @param {any} payload
+ * @returns {KickedOfflineInfo | null}
+ */
+function extractKickedOfflineInfo(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const src =
+    (payload.kickedInfo && typeof payload.kickedInfo === "object" ? payload.kickedInfo : null) ||
+    (payload.info && typeof payload.info === "object" ? payload.info : null) ||
+    (payload.data && typeof payload.data === "object" ? payload.data : null) ||
+    payload;
+
+  /** @type {KickedOfflineInfo} */
+  const out = {};
+  let hasField = false;
+
+  const rawKickedType = src.kickedType ?? src.kicked_type ?? payload.kickedType ?? payload.kicked_type;
+  if (typeof rawKickedType === "number" && Number.isFinite(rawKickedType)) {
+    out.kicked_type = Math.trunc(rawKickedType);
+    hasField = true;
+  } else if (typeof rawKickedType === "string" && rawKickedType.trim()) {
+    out.kicked_type = rawKickedType.trim().slice(0, 64);
+    hasField = true;
+  }
+
+  const rawSecType =
+    src.securityKickedType ??
+    src.security_kicked_type ??
+    payload.securityKickedType ??
+    payload.security_kicked_type;
+  if (typeof rawSecType === "number" && Number.isFinite(rawSecType)) {
+    out.security_kicked_type = Math.trunc(rawSecType);
+    hasField = true;
+  } else if (typeof rawSecType === "string" && rawSecType.trim()) {
+    out.security_kicked_type = rawSecType.trim().slice(0, 64);
+    hasField = true;
+  }
+
+  const rawSameDevice = src.sameDevice ?? src.same_device ?? payload.sameDevice ?? payload.same_device;
+  if (typeof rawSameDevice === "boolean") {
+    out.same_device = rawSameDevice;
+    hasField = true;
+  }
+
+  const rawAppId = src.appId ?? src.app_id ?? payload.appId ?? payload.app_id;
+  if (typeof rawAppId === "number" && Number.isFinite(rawAppId) && rawAppId >= 0) {
+    out.app_id = Math.trunc(rawAppId);
+    hasField = true;
+  } else if (typeof rawAppId === "string" && /^\d{1,12}$/.test(rawAppId.trim())) {
+    out.app_id = Number(rawAppId.trim());
+    hasField = true;
+  }
+
+  const rawInstanceId =
+    src.instanceId ?? src.instance_id ?? payload.instanceId ?? payload.instance_id;
+  if (typeof rawInstanceId === "number" && Number.isFinite(rawInstanceId)) {
+    out.instance_id = Math.trunc(rawInstanceId);
+    hasField = true;
+  }
+
+  const rawTitle = src.tipsTitle ?? src.tips_title ?? payload.tipsTitle ?? payload.tips_title;
+  if (typeof rawTitle === "string" && rawTitle.trim()) {
+    out.tips_title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 120);
+    hasField = true;
+  }
+
+  const rawDesc = src.tipsDesc ?? src.tips_desc ?? payload.tipsDesc ?? payload.tips_desc;
+  if (typeof rawDesc === "string" && rawDesc.trim()) {
+    out.tips_desc = rawDesc.replace(/\s+/g, " ").trim().slice(0, 200);
+    hasField = true;
+  }
+
+  return hasField ? out : null;
+}
+
+/**
+ * Formats structured `KickedOfflineInfo` diagnostic fields into a compact log/message suffix.
+ * @param {KickedOfflineInfo | null | undefined} info
+ * @returns {string}
+ */
+function formatKickedOfflineDetails(info) {
+  if (!info || typeof info !== "object") return "";
+  /** @type {string[]} */
+  const parts = [];
+  if (info.kicked_type !== undefined) parts.push(`kickedType=${info.kicked_type}`);
+  if (info.security_kicked_type !== undefined) {
+    parts.push(`securityKickedType=${info.security_kicked_type}`);
+  }
+  if (info.same_device !== undefined) parts.push(`sameDevice=${info.same_device}`);
+  if (info.app_id !== undefined) parts.push(`appId=${info.app_id}`);
+  if (info.instance_id !== undefined) parts.push(`instanceId=${info.instance_id}`);
+  return parts.join(", ");
+}
+
+/**
+ * Returns true when an error indicates a kernel RPC method does not exist or is not
+ * callable on the current QQ NT build (rather than a server-side login rejection).
+ * @param {any} err
+ * @returns {boolean}
+ */
+function isMethodUnavailableError(err) {
+  if (!err) return false;
+  if (err.rosmontisUnavailable === true) return true;
+  const msg = String(err?.message || err || "");
+  return (
+    /ROSMONTIS_BRIDGE_UNAVAILABLE/i.test(msg) ||
+    /NTQQ service unavailable/i.test(msg) ||
+    /ntApi has no handler/i.test(msg) ||
+    /\bis not a function\b/i.test(msg)
+  );
+}
+
+/**
+ * Selects quick-login RPC candidates to attempt, skipping methods positively proven
+ * absent on a captured `wrapperSession` or explicit (non-wildcard) `ntApi`.
+ * @param {LoginRecoveryHost} host
+ * @returns {string[]}
+ */
+function selectQuickLoginCommands(host) {
+  const candidates = [
+    "nodeIKernelLoginService/quickLoginWithUin",
+    "nodeIKernelLoginService/quickLogin",
+  ];
+  const cs = host?.capturedServices;
+  if (!cs || typeof cs !== "object") {
+    return candidates;
+  }
+  const session =
+    cs.wrapperSession ||
+    cs.ntStore?.wrapperSession ||
+    cs.ntStore?.session ||
+    cs.ntSessionManager?.ntStore?.wrapperSession ||
+    cs.ntSessionManager?.ntStore?.session ||
+    null;
+  let hasConcreteLoginService = false;
+  if (session && typeof session.getLoginService === "function") {
+    try {
+      const svc = session.getLoginService();
+      if (svc && (typeof svc === "object" || typeof svc === "function")) {
+        hasConcreteLoginService = true;
+      }
+    } catch (_err) {
+      // Ignore probe error; fall back to probing all candidates.
+    }
+  }
+  if (!hasConcreteLoginService) {
+    return candidates;
+  }
+  return candidates.filter((cmd) => {
+    const [, methodName] = cmd.split("/");
+    return hasKernelMethod(host, "nodeIKernelLoginService", methodName);
+  });
+}
+
+/**
  * @param {string | number} selfUin
  * @param {any} firstArg
  */
 function buildBotOfflineNoticePayload(selfUin, firstArg) {
+  const kicked = extractKickedOfflineInfo(firstArg);
   return {
     user_id: pickPositiveUin(selfUin),
-    tag: String(firstArg?.tipsTitle || "kicked_offline"),
-    message: String(firstArg?.tipsDesc || "QQ offline"),
+    tag: String(kicked?.tips_title || firstArg?.tipsTitle || "kicked_offline"),
+    message: String(kicked?.tips_desc || firstArg?.tipsDesc || "QQ offline"),
+    ...(kicked?.kicked_type !== undefined ? { kicked_type: kicked.kicked_type } : {}),
+    ...(kicked?.security_kicked_type !== undefined
+      ? { security_kicked_type: kicked.security_kicked_type }
+      : {}),
+    ...(kicked?.same_device !== undefined ? { same_device: kicked.same_device } : {}),
+    ...(kicked?.app_id !== undefined ? { app_id: kicked.app_id } : {}),
+    ...(kicked?.instance_id !== undefined ? { instance_id: kicked.instance_id } : {}),
   };
 }
 
@@ -436,7 +607,7 @@ class LoginRecovery {
    * Records a login failure or re-login requirement and emits a deduplicated WARN log.
    * Preserves a previously captured specific QQ error code (e.g. `w21`) if a later
    * generic fallback lacks a code.
-   * @param {{ source?: string, reason?: string, code?: string, message?: string, reloginRequired?: boolean }} info
+   * @param {{ source?: string, reason?: string, code?: string, message?: string, reloginRequired?: boolean, kickedInfo?: KickedOfflineInfo | null }} info
    * @returns {LoginErrorInfo}
    */
   recordLoginError(info) {
@@ -448,6 +619,8 @@ class LoginRecovery {
       .trim()
       .slice(0, MAX_LOGIN_ERROR_MESSAGE_LEN);
     const reloginRequired = info?.reloginRequired !== false;
+    const incomingKickedInfo =
+      info?.kickedInfo && typeof info.kickedInfo === "object" ? info.kickedInfo : null;
 
     const prev = this._loginError;
     const keepPrevCode = !incomingCode && Boolean(prev?.code);
@@ -456,6 +629,7 @@ class LoginRecovery {
       incomingMessage || (keepPrevCode ? String(prev?.message || "") : String(prev?.message || ""));
     const finalSource = keepPrevCode && !incomingMessage && prev?.source ? prev.source : source;
     const finalReason = keepPrevCode && !incomingMessage && prev?.reason ? prev.reason : reason;
+    const finalKickedInfo = incomingKickedInfo || prev?.kickedInfo || undefined;
 
     /** @type {LoginErrorInfo} */
     const next = {
@@ -464,6 +638,7 @@ class LoginRecovery {
       code: finalCode,
       message: finalMessage,
       at: Date.now(),
+      ...(finalKickedInfo ? { kickedInfo: finalKickedInfo } : {}),
     };
 
     if (reloginRequired) {
@@ -508,6 +683,7 @@ class LoginRecovery {
         ...(err?.message ? { error_message: err.message } : {}),
         ...(err?.source ? { source: err.source } : {}),
         ...(err?.at ? { updated_at: err.at } : {}),
+        ...(err?.kickedInfo ? { kicked_info: err.kickedInfo } : {}),
       };
     }
     return {
@@ -518,6 +694,7 @@ class LoginRecovery {
       ...(err?.message ? { error_message: err.message } : {}),
       ...(err?.source ? { source: err.source } : {}),
       ...(err?.at ? { updated_at: err.at } : {}),
+      ...(err?.kickedInfo ? { kicked_info: err.kickedInfo } : {}),
     };
   }
 
@@ -627,12 +804,25 @@ class LoginRecovery {
     this.host.lastQrCodeBase64 = "";
     this.host._resetHumanSessionState?.({ resetRenderer: true });
     const parsed = extractLoginErrorInfo(firstArg, "onKickedOffLine");
+    const kickedInfo = extractKickedOfflineInfo(firstArg);
+    const detailSuffix = formatKickedOfflineDetails(kickedInfo);
+    const baseMsg =
+      parsed.message ||
+      String(kickedInfo?.tips_desc || kickedInfo?.tips_title || firstArg?.tipsDesc || firstArg?.tipsTitle || "QQ kicked offline");
+    const fullMessage = detailSuffix ? `${baseMsg} (${detailSuffix})` : baseMsg;
     this.recordLoginError({
       source: "onKickedOffLine",
       reason: "kicked_offline",
       code: parsed.code,
-      message: parsed.message || String(firstArg?.tipsDesc || firstArg?.tipsTitle || "QQ kicked offline"),
+      message: fullMessage,
       reloginRequired: true,
+      kickedInfo,
+    });
+    this.host._ensureAnomalyRecorder?.().record({
+      kind: "kicked_offline",
+      eventName: "onKickedOffLine",
+      error: fullMessage,
+      payload: firstArg,
     });
     this.host._dispatchInboundEvent?.(
       formatNoticeEvent(
@@ -662,6 +852,12 @@ class LoginRecovery {
         message: parsed.message,
         reloginRequired: true,
       });
+      this.host._ensureAnomalyRecorder?.().record({
+        kind: "login_failure",
+        eventName,
+        error: parsed.code ? `[${parsed.code}] ${parsed.message}` : parsed.message,
+        payload,
+      });
       return;
     }
 
@@ -675,18 +871,31 @@ class LoginRecovery {
           message: parsed.message,
           reloginRequired: true,
         });
+        this.host._ensureAnomalyRecorder?.().record({
+          kind: "login_failure",
+          eventName,
+          error: parsed.code ? `[${parsed.code}] ${parsed.message}` : parsed.message,
+          payload,
+        });
       }
       return;
     }
 
     if (eventName === "onQRCodeSessionFailed") {
       if (!this.host.online) {
+        const errMsg = parsed.message || "QR login session failed";
         this.recordLoginError({
           source: eventName,
           reason: "qr_session_failed",
           code: parsed.code,
-          message: parsed.message || "QR login session failed",
+          message: errMsg,
           reloginRequired: true,
+        });
+        this.host._ensureAnomalyRecorder?.().record({
+          kind: "login_failure",
+          eventName,
+          error: parsed.code ? `[${parsed.code}] ${errMsg}` : errMsg,
+          payload,
         });
       }
       return;
@@ -715,13 +924,20 @@ class LoginRecovery {
           : eventName === "onQQLoginNumLimited"
             ? "login_num_limited"
             : "relogin_required";
+    const errMsg = parsed.message || `QQ login failed (${eventName})`;
 
     this.recordLoginError({
       source: eventName,
       reason,
       code: parsed.code,
-      message: parsed.message || `QQ login failed (${eventName})`,
+      message: errMsg,
       reloginRequired: true,
+    });
+    this.host._ensureAnomalyRecorder?.().record({
+      kind: "login_failure",
+      eventName,
+      error: parsed.code ? `[${parsed.code}] ${errMsg}` : errMsg,
+      payload,
     });
   }
 
@@ -962,22 +1178,26 @@ class LoginRecovery {
     let lastFailureRes = null;
     /** @type {any} */
     let lastFailureErr = null;
+    let onlyMethodUnavailable = true;
     let methodUsed = "";
-    for (const cmd of [
-      "nodeIKernelLoginService/quickLoginWithUin",
-      "nodeIKernelLoginService/quickLogin",
-    ]) {
+    const quickLoginCmds = selectQuickLoginCommands(this.host);
+    for (const cmd of quickLoginCmds) {
       try {
         quickRes = await this.host.invokeNt(cmd, { uin }, [uin]);
         const code = Number(quickRes?.result ?? quickRes?.resultCode ?? 0);
         const parsedErr = extractLoginErrorInfo(quickRes, cmd);
         if (!Number.isNaN(code) && code === 0 && !parsedErr.hasError) {
           methodUsed = cmd;
+          onlyMethodUnavailable = false;
           break;
         }
         lastFailureRes = quickRes;
+        onlyMethodUnavailable = false;
       } catch (err) {
-        lastFailureErr = err;
+        if (!isMethodUnavailableError(err)) {
+          lastFailureErr = err;
+          onlyMethodUnavailable = false;
+        }
         this.host.logger?.debug?.("login_recovery", err);
       }
     }
@@ -1030,7 +1250,15 @@ class LoginRecovery {
           reloginRequired: true,
         });
       }
-      await this.inspectRendererLoginPrompt(wc);
+      const promptHit = await this.inspectRendererLoginPrompt(wc);
+      if (!parsedFailure.hasError && !promptHit && onlyMethodUnavailable) {
+        this.recordLoginError({
+          source: "quick_login",
+          reason: "quick_login_unavailable",
+          message: "Quick login RPC is unavailable on this QQ build; please login via QR code",
+          reloginRequired: true,
+        });
+      }
     } else if (!this.host.online) {
       this.scheduleRendererPromptCheck(wc, 3000);
     }
@@ -1053,6 +1281,10 @@ module.exports = {
   extractQqErrorCodeFromText,
   extractLoginErrorInfo,
   extractPromptFromRendererText,
+  extractKickedOfflineInfo,
+  formatKickedOfflineDetails,
+  isMethodUnavailableError,
+  selectQuickLoginCommands,
   isSessionInitSuccess,
   selectQuickLoginAccount,
   buildBotOfflineNoticePayload,

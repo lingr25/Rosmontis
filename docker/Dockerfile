@@ -87,7 +87,7 @@ RUN if [ "${REQUIRE_QQ_DEB_SHA256}" = "1" ] && [ -z "${QQ_DEB_SHA256}" ]; then \
        printf '%s  /tmp/linuxqq.deb\n' "${QQ_DEB_SHA256}" | sha256sum -c -; \
      fi \
   && apt-get install -y --no-install-recommends /tmp/linuxqq.deb \
-  && rm -f /tmp/linuxqq.deb \
+  && rm -f /tmp/linuxqq.deb /etc/machine-id /var/lib/dbus/machine-id \
   && rm -rf /var/lib/apt/lists/*
 
 RUN (getent group 1000 >/dev/null || groupadd -g 1000 rosmontis) \

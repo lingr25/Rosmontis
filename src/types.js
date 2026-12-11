@@ -656,6 +656,18 @@
  */
 
 /**
+ * Structured NTQQ `onKickedOffLine` diagnostic metadata preserved without PII.
+ * @typedef {object} KickedOfflineInfo
+ * @property {number | string} [kicked_type]
+ * @property {number | string} [security_kicked_type]
+ * @property {boolean} [same_device]
+ * @property {number} [app_id]
+ * @property {number} [instance_id]
+ * @property {string} [tips_title]
+ * @property {string} [tips_desc]
+ */
+
+/**
  * Normalized login failure / re-login requirement detail captured from NTQQ kernel
  * login events, quick-login responses, or login-page security prompts.
  * @typedef {object} LoginErrorInfo
@@ -664,6 +676,7 @@
  * @property {string} code
  * @property {string} message
  * @property {number} at
+ * @property {KickedOfflineInfo} [kickedInfo]
  */
 
 /**
@@ -677,6 +690,7 @@
  * @property {string} [error_message]
  * @property {string} [source]
  * @property {number} [updated_at]
+ * @property {KickedOfflineInfo} [kicked_info]
  */
 
 module.exports = {};
