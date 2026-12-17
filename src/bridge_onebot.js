@@ -40,6 +40,8 @@ const {
   MessageIdStore,
   UinUidStore,
   pickPositiveUin,
+  hasUnconfirmedSendStatus,
+  isConfirmedSendStatus,
 } = require("./onebot/stores");
 
 const {
@@ -73,6 +75,8 @@ module.exports = {
   MessageIdStore,
   UinUidStore,
   pickPositiveUin,
+  hasUnconfirmedSendStatus,
+  isConfirmedSendStatus,
   stripTransientNtMedia,
   escapeCqText,
   unescapeCqText,

@@ -17,7 +17,7 @@ const { execFile } = require("child_process");
 const { pathToFileURL } = require("url");
 
 const { segmentsToCqCode, normalizeOneBotMessage } = require("./cq_codec");
-const { pickPositiveUin, lookupCachedUin } = require("./stores");
+const { pickPositiveUin, lookupCachedUin, hasUnconfirmedSendStatus } = require("./stores");
 const { resolveMediaSource } = require("../core/media_security");
 const { resolveFfmpegPathFromEnv } = require("../core/env");
 const {
@@ -351,6 +351,48 @@ function buildNtRecordUri(pttElement) {
 }
 
 /**
+ * Verifies that a cached `MessageIdStore` entry found via `(chatType, peerUid, msgSeq)`
+ * fallback is consistent with the incoming NTQQ `replyElement`'s sender/time metadata.
+ *
+ * @param {Record<string, any>} re
+ * @param {Record<string, any>} hit
+ * @returns {boolean}
+ */
+function _replyElementMatchesEntry(re, hit) {
+  if (!re || !hit) return false;
+  if (hit.seqProvisional || hasUnconfirmedSendStatus(hit.rawMsg)) return false;
+
+  const reUin = pickPositiveUin(re.senderUid, re.senderUin);
+  const hitUin = pickPositiveUin(hit.senderUin);
+  if (reUin > 0 && hitUin > 0 && reUin !== hitUin) {
+    return false;
+  }
+
+  const reUid =
+    typeof re.senderUidStr === "string" && re.senderUidStr.trim() && re.senderUidStr.trim() !== "0"
+      ? re.senderUidStr.trim()
+      : typeof re.senderUid === "string" && re.senderUid.trim().startsWith("u_")
+      ? re.senderUid.trim()
+      : "";
+  const hitUid =
+    typeof hit.senderUid === "string" && hit.senderUid.trim() && hit.senderUid.trim() !== "0"
+      ? hit.senderUid.trim()
+      : "";
+  if (reUid && hitUid && reUid !== hitUid) {
+    return false;
+  }
+
+  const reTime = Number(re.replyMsgTime || 0);
+  const hitTime = Number(hit.msgTime ?? hit.time ?? 0);
+  if (Number.isFinite(reTime) && reTime > 0 && Number.isFinite(hitTime) && hitTime > 0) {
+    if (Math.abs(reTime - hitTime) > 300) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Convert NTQQ `ntMsg` (or `{ elements, chatType, peerUid }`) into OneBot v11
  * `{ segments, raw_message }`.
  *
@@ -581,6 +623,7 @@ function ntMsgToOneBotSegments(ntMsg, ctx = {}) {
         re.replayMsgSeq && String(re.replayMsgSeq) !== "0" ? String(re.replayMsgSeq) : "";
 
       let resolvedShortId = null;
+      let seqLookupMismatch = false;
       if (messageIdStore) {
         if (rawReplyMsgId) {
           const hit = messageIdStore.getByMsgId(rawReplyMsgId);
@@ -588,17 +631,31 @@ function ntMsgToOneBotSegments(ntMsg, ctx = {}) {
         }
         if (!resolvedShortId && rawReplySeq && peerUid) {
           const hit = messageIdStore.getByPeerAndSeq(chatType, peerUid, rawReplySeq);
-          if (hit) resolvedShortId = hit.shortId;
+          if (hit) {
+            if (_replyElementMatchesEntry(re, hit)) {
+              resolvedShortId = hit.shortId;
+            } else {
+              seqLookupMismatch = true;
+            }
+          }
         }
         if (!resolvedShortId && (rawReplyMsgId || rawReplySeq)) {
+          const reSenderUin = pickPositiveUin(re.senderUid, re.senderUin);
+          const reSenderUid = re.senderUidStr ? String(re.senderUidStr) : "";
+          const syntheticKey = seqLookupMismatch
+            ? `seq_${chatType}_${peerUid}_${rawReplySeq}_${
+                reSenderUin > 0 ? reSenderUin : reSenderUid || re.replyMsgTime || "mismatch"
+              }`
+            : `seq_${chatType}_${peerUid}_${rawReplySeq}`;
           resolvedShortId = messageIdStore.register(
-            rawReplyMsgId || `seq_${chatType}_${peerUid}_${rawReplySeq}`,
+            rawReplyMsgId || syntheticKey,
             { chatType, peerUid, guildId: "" },
             rawReplySeq || "0",
             {
-              senderUin: re.senderUid ? String(re.senderUid) : "",
-              senderUid: re.senderUidStr ? String(re.senderUidStr) : "",
+              senderUin: reSenderUin > 0 ? String(reSenderUin) : re.senderUid ? String(re.senderUid) : "",
+              senderUid: reSenderUid,
               msgTime: Number(re.replyMsgTime || 0),
+              ...(seqLookupMismatch ? { provisionalSeq: true } : {}),
             }
           );
         }

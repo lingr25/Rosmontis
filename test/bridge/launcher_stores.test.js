@@ -371,3 +371,86 @@ test("MessageIdStore maxRawEntries eviction, hoisted msgRandom, offline get_msg,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MessageIdStore skips byPeerSeq for provisional msgSeq, cleans stale keys on seq update, and guards snapshots", () => {
+  assert.strictEqual(onebot.hasUnconfirmedSendStatus({ sendStatus: 0 }), true);
+  assert.strictEqual(onebot.hasUnconfirmedSendStatus({ sendStatus: 1 }), true);
+  assert.strictEqual(onebot.hasUnconfirmedSendStatus({ sendStatus: 2 }), false);
+  assert.strictEqual(onebot.hasUnconfirmedSendStatus({ sendStatus: 3 }), true);
+  assert.strictEqual(onebot.hasUnconfirmedSendStatus({}), false);
+  assert.strictEqual(onebot.isConfirmedSendStatus({ sendStatus: 2 }), true);
+  assert.strictEqual(onebot.isConfirmedSendStatus({ sendStatus: 1 }), false);
+  assert.strictEqual(onebot.isConfirmedSendStatus({}), false);
+
+  const store = new onebot.MessageIdStore(50);
+  const peer = { chatType: 1, peerUid: "u_friend_seq", guildId: "" };
+
+  const sUser = store.register("7800000000000001001", peer, "300", {
+    senderUin: "100020002",
+    senderUid: "u_friend_seq",
+    msgTime: 1790000100,
+  });
+
+  // Outbound echo reusing the prior message's msgSeq must not overwrite byPeerSeq["1:u_friend_seq:300"]
+  const echoRaw = { msgId: "7800000000000001002", msgSeq: "300", sendStatus: 1 };
+  const sBot = store.register("7800000000000001002", peer, "300", {
+    senderUin: "100010001",
+    senderUid: "u_self",
+    msgTime: 1790000110,
+    provisionalSeq: true,
+    rawMsg: echoRaw,
+  });
+  assert.notStrictEqual(sBot, sUser);
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+  assert.strictEqual(store.getByShortId(sBot)?.msgSeq, "0");
+  assert.strictEqual(store.getByShortId(sBot)?.seqProvisional, true);
+
+  // Snapshot persistence during provisional window must not poison reloaded byPeerSeq
+  const snap = store.toSnapshot();
+  const reloaded = new onebot.MessageIdStore(50);
+  reloaded.loadSnapshot(snap);
+  assert.strictEqual(reloaded.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+
+  // Also test implicit provisional rawMsg without sendStatus when reused directly (e.g. cached get_msg)
+  const mockEchoRaw = { msgId: "7800000000000001003", msgSeq: "300" };
+  const sMock = store.register("7800000000000001003", peer, "300", {
+    provisionalSeq: true,
+    rawMsg: mockEchoRaw,
+  });
+  store.register("7800000000000001003", peer, "300", { rawMsg: mockEchoRaw });
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+  assert.strictEqual(store.getByShortId(sMock)?.seqProvisional, true);
+
+  // Confirming the outbound message updates msgSeq & indexes its real slot while keeping the same shortId
+  const confirmedRaw = { msgId: "7800000000000001002", msgSeq: "301", sendStatus: 2 };
+  const sBotConfirmed = store.register("7800000000000001002", peer, "301", {
+    rawMsg: confirmedRaw,
+  });
+  assert.strictEqual(sBotConfirmed, sBot);
+  assert.strictEqual(store.getByShortId(sBot)?.msgSeq, "301");
+  assert.strictEqual(store.getByShortId(sBot)?.seqProvisional, false);
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "301")?.shortId, sBot);
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+
+  // Late provisional re-registration (race with sendMsg awaiting echo) must not downgrade confirmed seq or rawMsg
+  store.register("7800000000000001002", peer, "300", {
+    provisionalSeq: true,
+    rawMsg: echoRaw,
+  });
+  assert.strictEqual(store.getByShortId(sBot)?.msgSeq, "301");
+  assert.strictEqual(store.getByShortId(sBot)?.rawMsg?.sendStatus, 2);
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+
+  // Updating an already-indexed entry's msgSeq removes the stale byPeerSeq key
+  const sMoved = store.register("7800000000000001004", peer, "400");
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "400")?.shortId, sMoved);
+  store.register("7800000000000001004", peer, "401");
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "400"), null);
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "401")?.shortId, sMoved);
+
+  // Unconfirmed placeholder registration via sendStatus alone (without explicit provisionalSeq) also skips byPeerSeq
+  store.register("7800000000000001005", peer, "300", {
+    rawMsg: { msgId: "7800000000000001005", msgSeq: "300", sendStatus: 3 },
+  });
+  assert.strictEqual(store.getByPeerAndSeq(1, "u_friend_seq", "300")?.shortId, sUser);
+});

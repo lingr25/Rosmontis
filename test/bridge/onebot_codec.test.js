@@ -321,3 +321,82 @@ test("GrayTip recall & poke & group upload notice events format accurately", () 
   assert.strictEqual(pokeEv.user_id, 10001);
   assert.strictEqual(pokeEv.target_id, 100010001);
 });
+
+test("ntMsgToOneBotSegments replyElement seq fallback verifies sender/time and skips provisional entries without clobbering byPeerSeq", () => {
+  const msgIdStore = new onebot.MessageIdStore();
+  const peer = { chatType: 1, peerUid: "u_friend_reply", guildId: "" };
+
+  const botShortId = msgIdStore.register("7810000000000000500", peer, "500", {
+    senderUin: "100010001",
+    senderUid: "u_bot",
+    msgTime: 1790000100,
+  });
+
+  const makeReply = (replyElement) =>
+    onebot.ntMsgToOneBotSegments(
+      {
+        chatType: 1,
+        peerUid: "u_friend_reply",
+        elements: [{ elementType: 7, replyElement }],
+      },
+      { messageIdStore: msgIdStore }
+    ).segments[0];
+
+  // Mismatched sender UIN must not resolve to botShortId and must not overwrite byPeerSeq["1:u_friend_reply:500"]
+  const mismatchedUin = makeReply({
+    replayMsgId: "0",
+    sourceMsgIdInRecords: "0",
+    replayMsgSeq: "500",
+    senderUid: "100020002",
+    senderUidStr: "u_friend_reply",
+    replyMsgTime: "1790000090",
+  });
+  assert.notStrictEqual(mismatchedUin.data.id, String(botShortId));
+  assert.strictEqual(msgIdStore.getByPeerAndSeq(1, "u_friend_reply", "500")?.shortId, botShortId);
+
+  // Matching sender UIN with small clock skew resolves cleanly
+  const matched = makeReply({
+    replayMsgId: "0",
+    replayMsgSeq: "500",
+    senderUid: "100010001",
+    replyMsgTime: "1790000105",
+  });
+  assert.strictEqual(matched.data.id, String(botShortId));
+
+  // Matching sender UIN with excessive timestamp drift (>300s) is rejected
+  const staleTime = makeReply({
+    replayMsgId: "0",
+    replayMsgSeq: "500",
+    senderUid: "100010001",
+    replyMsgTime: "1790001000",
+  });
+  assert.notStrictEqual(staleTime.data.id, String(botShortId));
+
+  // UID-only mismatch is rejected
+  const mismatchedUid = makeReply({
+    replayMsgId: "0",
+    replayMsgSeq: "500",
+    senderUid: "0",
+    senderUidStr: "u_someone_else",
+  });
+  assert.notStrictEqual(mismatchedUid.data.id, String(botShortId));
+
+  // Pre-existing provisional entry in byPeerSeq (e.g. legacy state across hot reload) is rejected
+  const staleShortId = msgIdStore.register("7810000000000000501", peer, "501", {
+    senderUin: "100010001",
+    senderUid: "u_bot",
+    msgTime: 1790000100,
+  });
+  msgIdStore.getByShortId(staleShortId).rawMsg = {
+    msgId: "7810000000000000501",
+    msgSeq: "501",
+    sendStatus: 1,
+  };
+  const provisionalHit = makeReply({
+    replayMsgId: "0",
+    replayMsgSeq: "501",
+    senderUid: "100010001",
+    replyMsgTime: "1790000100",
+  });
+  assert.notStrictEqual(provisionalHit.data.id, String(staleShortId));
+});

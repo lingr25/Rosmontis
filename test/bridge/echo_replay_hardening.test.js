@@ -565,3 +565,209 @@ test("Empty env token preserves config token; sendEcho isolates element types/md
     }
   }
 });
+
+test("onAddSendMsg lagging msgSeq does not poison private reply lookup and onMsgInfoListUpdate syncs confirmed msgSeq", async () => {
+  const emitted = [];
+  let bridge = null;
+  bridge = new mainMod.NtqqOneBotBridge({
+    selfUin: "100010001",
+    selfUid: "u_self",
+    online: true,
+    config: {
+      httpServers: [],
+      wsServers: [],
+      wsClients: [],
+      heartbeatIntervalMs: 0,
+      humanSimulation: false,
+      sendEchoTimeoutMs: 80,
+      quietLogs: true,
+    },
+    rendererExecute: async (cmd, args) => {
+      if (cmd === "nodeIKernelMsgService/sendMsg") {
+        const text = args[0]?.msgElements?.[0]?.textElement?.content || "";
+        // Simulate NTQQ's optimistic onAddSendMsg carrying the previous message's msgSeq ("100")
+        setImmediate(() => {
+          bridge.inboundPipeline
+            ._handleKernelEvent("nodeIKernelMsgListener", "onAddSendMsg", [
+              {
+                msgRecord: {
+                  msgId: "7820000000000000002",
+                  msgSeq: "100",
+                  sendStatus: 1,
+                  msgTime: "1790000110",
+                  chatType: 1,
+                  peerUid: "u_friend",
+                  senderUid: "u_self",
+                  senderUin: "100010001",
+                  elements: [{ elementType: 1, textElement: { content: text, atType: 0 } }],
+                },
+              },
+            ])
+            .catch(() => {});
+        });
+        return { result: 0, errMsg: "" };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    },
+  });
+  bridge.uinUidStore.record("100020002", "u_friend");
+  bridge.on("onebot_event", (ev) => emitted.push(ev));
+
+  try {
+    // 1. User sends a private message at msgSeq=100
+    await bridge.inboundPipeline._processIncomingNtMessage({
+      msgId: "7820000000000000001",
+      msgSeq: "100",
+      msgTime: "1790000100",
+      chatType: 1,
+      peerUid: "u_friend",
+      peerUin: "100020002",
+      senderUid: "u_friend",
+      senderUin: "100020002",
+      sendNickName: "Friend",
+      elements: [{ elementType: 1, textElement: { content: "original user msg", atType: 0 } }],
+    });
+    const userMsgEv = emitted.find((e) => e.post_type === "message");
+    assert.ok(userMsgEv, "user message must be emitted");
+
+    // 2. Bot replies; onAddSendMsg carries lagging msgSeq=100 with sendStatus=1
+    const sendRes = await bridge.handleOneBotAction("send_private_msg", {
+      user_id: 100020002,
+      message: "bot first bubble",
+    });
+    assert.strictEqual(sendRes.status, "ok");
+    const botShortId = sendRes.data.message_id;
+    assert.strictEqual(bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "100")?.shortId, userMsgEv.message_id);
+
+    // 3. Reading get_msg on the still-provisional bot message must not poison byPeerSeq["1:u_friend:100"]
+    const botGetMsg = await bridge.handleOneBotAction("get_msg", { message_id: botShortId });
+    assert.strictEqual(botGetMsg.status, "ok");
+    assert.strictEqual(bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "100")?.shortId, userMsgEv.message_id);
+
+    // 4. An uncached onMsgInfoListUpdate with lagging msgSeq=100 must not overwrite the user message's rawMsg
+    await bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onMsgInfoListUpdate", [
+      [
+        {
+          msgId: "7820000000000000099",
+          msgSeq: "100",
+          sendStatus: 1,
+          chatType: 1,
+          peerUid: "u_friend",
+          elements: [{ elementType: 1, textElement: { content: "unrelated sending msg", atType: 0 } }],
+        },
+      ],
+    ]);
+    assert.strictEqual(
+      bridge.messageIdStore.getByShortId(userMsgEv.message_id)?.rawMsg?.msgId,
+      "7820000000000000001"
+    );
+
+    // 5. User replies quoting their own msgSeq=100 (replayMsgId="0") -> must resolve to userMsgEv, not botShortId
+    await bridge.inboundPipeline._processIncomingNtMessage({
+      msgId: "7820000000000000003",
+      msgSeq: "102",
+      msgTime: "1790000120",
+      chatType: 1,
+      peerUid: "u_friend",
+      peerUin: "100020002",
+      senderUid: "u_friend",
+      senderUin: "100020002",
+      sendNickName: "Friend",
+      elements: [
+        {
+          elementType: 7,
+          replyElement: {
+            replayMsgId: "0",
+            sourceMsgIdInRecords: "0",
+            replayMsgSeq: "100",
+            senderUid: "100020002",
+            senderUidStr: "u_friend",
+            replyMsgTime: "1790000100",
+          },
+        },
+        { elementType: 1, textElement: { content: "quoting myself", atType: 0 } },
+      ],
+    });
+    const replySelfEv = emitted.filter((e) => e.post_type === "message").pop();
+    const replySelfSeg = replySelfEv.message.find((s) => s.type === "reply");
+    assert.strictEqual(replySelfSeg?.data?.id, String(userMsgEv.message_id));
+
+    // 6. Server ACK arrives via onMsgInfoListUpdate (sendStatus=2, real msgSeq=101) while rawMsg is non-null
+    await bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onMsgInfoListUpdate", [
+      [
+        {
+          msgId: "7820000000000000002",
+          msgSeq: "101",
+          sendStatus: 2,
+          msgTime: "1790000110",
+          chatType: 1,
+          peerUid: "u_friend",
+          senderUid: "u_self",
+          senderUin: "100010001",
+          elements: [{ elementType: 1, textElement: { content: "bot first bubble", atType: 0 } }],
+        },
+      ],
+    ]);
+    assert.strictEqual(bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "101")?.shortId, botShortId);
+    assert.strictEqual(bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "100")?.shortId, userMsgEv.message_id);
+
+    // 7. Quoting the bot's confirmed msgSeq=101 now resolves to botShortId
+    await bridge.inboundPipeline._processIncomingNtMessage({
+      msgId: "7820000000000000004",
+      msgSeq: "103",
+      msgTime: "1790000130",
+      chatType: 1,
+      peerUid: "u_friend",
+      peerUin: "100020002",
+      senderUid: "u_friend",
+      senderUin: "100020002",
+      sendNickName: "Friend",
+      elements: [
+        {
+          elementType: 7,
+          replyElement: {
+            replayMsgId: "0",
+            replayMsgSeq: "101",
+            senderUid: "100010001",
+            senderUidStr: "u_self",
+            replyMsgTime: "1790000110",
+          },
+        },
+        { elementType: 1, textElement: { content: "quoting bot", atType: 0 } },
+      ],
+    });
+    const replyBotEv = emitted.filter((e) => e.post_type === "message").pop();
+    assert.strictEqual(replyBotEv.message.find((s) => s.type === "reply")?.data?.id, String(botShortId));
+
+    // 8. sendStatus 1 -> 2 transition with identical msgSeq must not be suppressed by update dedup
+    bridge.messageIdStore.register(
+      "7820000000000000005",
+      { chatType: 1, peerUid: "u_friend", guildId: "" },
+      "104",
+      {
+        provisionalSeq: true,
+        rawMsg: { msgId: "7820000000000000005", msgSeq: "104", sendStatus: 1 },
+      }
+    );
+    const sameSeqBase = {
+      msgId: "7820000000000000005",
+      msgSeq: "104",
+      chatType: 1,
+      peerUid: "u_friend",
+      elements: [{ elementType: 1, textElement: { content: "same seq", atType: 0 } }],
+    };
+    await bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onMsgInfoListUpdate", [
+      [{ ...sameSeqBase, sendStatus: 1 }],
+    ]);
+    assert.strictEqual(bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "104"), null);
+    await bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onMsgInfoListUpdate", [
+      [{ ...sameSeqBase, sendStatus: 2 }],
+    ]);
+    assert.strictEqual(
+      bridge.messageIdStore.getByPeerAndSeq(1, "u_friend", "104")?.msgId,
+      "7820000000000000005"
+    );
+  } finally {
+    await bridge.stopServers();
+  }
+});

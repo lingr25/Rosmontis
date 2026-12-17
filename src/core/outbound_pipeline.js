@@ -15,6 +15,8 @@ const path = require("path");
 const {
   normalizeOneBotMessage,
   oneBotSegmentsToNtElements,
+  hasUnconfirmedSendStatus,
+  isConfirmedSendStatus,
 } = require("../bridge_onebot");
 const {
   EchoCorrelator,
@@ -625,6 +627,7 @@ class OutboundPipeline {
       let msgSeq = String(sendRes?.msgSeq || sendRes?.msgRecord?.msgSeq || "0");
       let msgTime = Math.floor(Date.now() / 1000);
       let echoRawMsg = sendRes?.msgRecord || null;
+      let fromEcho = false;
       const echoStats = this.bridge.sendEchoStats || this._ensureEchoCorrelator().stats;
       if (realMsgId) {
         echoWaiter.cancel();
@@ -637,6 +640,7 @@ class OutboundPipeline {
           if (msgSeq === "0" && echo.msgSeq) msgSeq = echo.msgSeq;
           if (Number.isFinite(echo.msgTime) && Number(echo.msgTime) > 0) msgTime = Number(echo.msgTime);
           if (echo.rawMsg) echoRawMsg = echo.rawMsg;
+          fromEcho = true;
           echoStats.matched += 1;
         } else {
           echoStats.timedOut += 1;
@@ -650,11 +654,15 @@ class OutboundPipeline {
         realMsgId = `sent_${Date.now()}`;
       }
 
+      const provisionalSeq = fromEcho
+        ? !isConfirmedSendStatus(echoRawMsg)
+        : hasUnconfirmedSendStatus(echoRawMsg || sendRes);
       const shortId = this.messageIdStore.register(realMsgId, peer, msgSeq, {
         senderUin: this.selfUin,
         senderUid: this.selfUid,
         groupId: peer.chatType === 2 ? peer.peerUid : "",
         msgTime,
+        provisionalSeq,
         rawMsg: echoRawMsg || null,
       });
       if (echoRawMsg && typeof this.messageIdStore.indexMsgMedia === "function") {
@@ -728,6 +736,7 @@ class OutboundPipeline {
         senderUin: this.selfUin,
         senderUid: this.selfUid,
         groupId: peer.chatType === 2 ? peer.peerUid : "",
+        provisionalSeq: hasUnconfirmedSendStatus(rawMsg || res),
         rawMsg,
       });
       if (rawMsg && typeof this.messageIdStore.indexMsgMedia === "function") {
@@ -746,6 +755,7 @@ class OutboundPipeline {
         ...(Number.isFinite(echo.msgTime) && Number(echo.msgTime) > 0
           ? { msgTime: Number(echo.msgTime) }
           : {}),
+        provisionalSeq: !isConfirmedSendStatus(rawMsg),
         rawMsg,
       });
       if (rawMsg && typeof this.messageIdStore.indexMsgMedia === "function") {

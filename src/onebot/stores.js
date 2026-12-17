@@ -814,8 +814,11 @@ class MessageIdStore {
       guildId: String(peer?.guildId || extra.guildId || ""),
     };
     const msgSeqStr = msgSeq !== undefined && msgSeq !== null ? String(msgSeq) : "";
-    const psKey = MessageIdStore._peerSeqKey(normPeer.chatType, normPeer.peerUid, msgSeqStr);
     const rawMsg = extra.rawMsg || null;
+    const isExplicitProvisional = Boolean(extra.provisionalSeq) || hasUnconfirmedSendStatus(rawMsg);
+    const provisionalPsKey = isExplicitProvisional
+      ? ""
+      : MessageIdStore._peerSeqKey(normPeer.chatType, normPeer.peerUid, msgSeqStr);
     const rawRandom =
       extra.msgRandom !== undefined && extra.msgRandom !== null && extra.msgRandom !== ""
         ? extra.msgRandom
@@ -827,8 +830,8 @@ class MessageIdStore {
     let existing = null;
     if (msgIdStr && this.byMsgId.has(msgIdStr)) {
       existing = this.byMsgId.get(msgIdStr) || null;
-    } else if (psKey && this.byPeerSeq.has(psKey)) {
-      const candidate = this.byPeerSeq.get(psKey);
+    } else if (provisionalPsKey && this.byPeerSeq.has(provisionalPsKey)) {
+      const candidate = this.byPeerSeq.get(provisionalPsKey);
       const candMsgId = candidate && candidate.msgId ? String(candidate.msgId) : "";
       if (
         candidate &&
@@ -842,7 +845,23 @@ class MessageIdStore {
       }
     }
 
+    const isReusedProvisionalRaw = Boolean(
+      rawMsg &&
+        existing &&
+        rawMsg === existing.rawMsg &&
+        existing.seqProvisional &&
+        !isConfirmedSendStatus(rawMsg)
+    );
+    const isProvisionalSeq = isExplicitProvisional || isReusedProvisionalRaw;
+    const effectiveSeqStr = isProvisionalSeq ? "" : msgSeqStr;
+    const psKey = MessageIdStore._peerSeqKey(normPeer.chatType, normPeer.peerUid, effectiveSeqStr);
+
     if (existing) {
+      const prevPsKey = MessageIdStore._peerSeqKey(
+        existing.peer?.chatType ?? existing.chatType,
+        existing.peer?.peerUid ?? existing.peerUid,
+        existing.msgSeq
+      );
       if (
         msgIdStr &&
         (!existing.msgId ||
@@ -858,9 +877,18 @@ class MessageIdStore {
         existing.chatType = normPeer.chatType;
         existing.peerUid = normPeer.peerUid;
       }
-      if (msgSeqStr && msgSeqStr !== "0") {
+      if (!isProvisionalSeq && msgSeqStr && msgSeqStr !== "0") {
         existing.msgSeq = msgSeqStr;
-        if (psKey) this.byPeerSeq.set(psKey, existing);
+        existing.seqProvisional = false;
+        const nextPsKey = MessageIdStore._peerSeqKey(
+          existing.chatType,
+          existing.peerUid,
+          msgSeqStr
+        );
+        if (prevPsKey && prevPsKey !== nextPsKey && this.byPeerSeq.get(prevPsKey) === existing) {
+          this.byPeerSeq.delete(prevPsKey);
+        }
+        if (nextPsKey) this.byPeerSeq.set(nextPsKey, existing);
       }
       if (extra.senderUin !== undefined) {
         const nextUin = String(extra.senderUin);
@@ -897,9 +925,16 @@ class MessageIdStore {
       if (!existing._mediaKeys) existing._mediaKeys = new Set();
       if (!existing._forwardKeys) existing._forwardKeys = new Set();
       if (rawMsg) {
-        existing.rawMsg = rawMsg;
-        this._touchRawId(existing.shortId);
-        this.indexMsgMedia(rawMsg, existing.shortId);
+        const existingHasConfirmedRaw = Boolean(
+          existing.rawMsg &&
+            !hasUnconfirmedSendStatus(existing.rawMsg) &&
+            !existing.seqProvisional
+        );
+        if (!isProvisionalSeq || !existingHasConfirmedRaw) {
+          existing.rawMsg = rawMsg;
+          this._touchRawId(existing.shortId);
+          this.indexMsgMedia(rawMsg, existing.shortId);
+        }
       }
       if (extra.oneBotEvent) existing.oneBotEvent = extra.oneBotEvent;
       this._touch(existing);
@@ -907,7 +942,7 @@ class MessageIdStore {
       return existing.shortId;
     }
 
-    const shortId = this._computeShortId(msgIdStr, normPeer, msgSeqStr);
+    const shortId = this._computeShortId(msgIdStr, normPeer, effectiveSeqStr);
     const resolvedTime = Number(
       extra.msgTime ?? extra.time ?? Math.floor(Date.now() / 1000)
     );
@@ -924,7 +959,8 @@ class MessageIdStore {
       peer: normPeer,
       chatType: normPeer.chatType,
       peerUid: normPeer.peerUid,
-      msgSeq: msgSeqStr || "0",
+      msgSeq: effectiveSeqStr || "0",
+      seqProvisional: isProvisionalSeq,
       msgRandom,
       senderUin: extra.senderUin !== undefined ? String(extra.senderUin) : "",
       senderUid: extra.senderUid !== undefined ? String(extra.senderUid) : "",
@@ -1049,6 +1085,7 @@ class MessageIdStore {
         chatType: normPeer.chatType,
         peerUid: normPeer.peerUid,
         msgSeq: msgSeqStr || "0",
+        seqProvisional: false,
         msgRandom,
         senderUin: item.senderUin !== undefined ? String(item.senderUin) : "",
         senderUid: item.senderUid !== undefined ? String(item.senderUid) : "",
@@ -1993,9 +2030,41 @@ function lookupCachedUin(uinUidStore, uid) {
   return 0;
 }
 
+/**
+ * Returns `true` when an NTQQ message record carries an explicit `sendStatus`
+ * other than `2` (`KSEND_STATUS_SUCCESS`: `0=FAILED`, `1=SENDING`,
+ * `2=SUCCESS`, `3=SUCCESS_NOSEQ`), meaning its `msgSeq` is not server-confirmed.
+ *
+ * @param {Record<string, any> | null | undefined} ntMsg
+ * @returns {boolean}
+ */
+function hasUnconfirmedSendStatus(ntMsg) {
+  if (!ntMsg || typeof ntMsg !== "object") return false;
+  const raw = ntMsg.sendStatus;
+  if (raw === undefined || raw === null || raw === "") return false;
+  const status = Number(raw);
+  return Number.isFinite(status) && status !== 2;
+}
+
+/**
+ * Returns `true` only when an NTQQ message record explicitly reports
+ * `sendStatus === 2` (`KSEND_STATUS_SUCCESS`).
+ *
+ * @param {Record<string, any> | null | undefined} ntMsg
+ * @returns {boolean}
+ */
+function isConfirmedSendStatus(ntMsg) {
+  if (!ntMsg || typeof ntMsg !== "object") return false;
+  const raw = ntMsg.sendStatus;
+  if (raw === undefined || raw === null || raw === "") return false;
+  return Number(raw) === 2;
+}
+
 module.exports = {
   pickPositiveUin,
   lookupCachedUin,
+  hasUnconfirmedSendStatus,
+  isConfirmedSendStatus,
   MessageIdStore,
   UinUidStore,
 };

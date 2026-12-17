@@ -612,6 +612,7 @@ function formatNtMsgToOneBotEvent(ntMsg, ctx = {}) {
           senderUid: ntMsg.senderUid || "",
           groupId,
           msgTime: time,
+          ...(ctx.provisionalSeq ? { provisionalSeq: true } : {}),
           rawMsg: ntMsg,
         }
       )

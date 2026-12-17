@@ -16,6 +16,8 @@ const {
   formatGroupUploadNotice,
   formatNoticeEvent,
   formatRequestEvent,
+  hasUnconfirmedSendStatus,
+  isConfirmedSendStatus,
 } = bridgeOnebot;
 const { isPrefixedEnvFlagOne } = require("./env");
 const { BoundedMap, setBoundedMap } = require("./primitives");
@@ -859,6 +861,7 @@ class InboundPipeline {
         uinUidStore: this.uinUidStore,
         messageIdStore: this.messageIdStore,
         reportSelfMessage: false,
+        provisionalSeq: !isConfirmedSendStatus(ntMsg),
       });
       if (ev && ev.message_id !== undefined) {
         this.messageIdStore?.indexMsgMedia?.(ntMsg, ev.message_id);
@@ -942,7 +945,11 @@ class InboundPipeline {
               .join(",")
           : "";
         const elCount = Array.isArray(ntMsg.elements) ? ntMsg.elements.length : 0;
-        const updateKey = `msgu:${eventName}:${ntMsg.msgId}:${ntMsg.msgSeq || 0}:${
+        const sendStatusTag =
+          ntMsg.sendStatus !== undefined && ntMsg.sendStatus !== null
+            ? String(ntMsg.sendStatus)
+            : "";
+        const updateKey = `msgu:${eventName}:${ntMsg.msgId}:${ntMsg.msgSeq || 0}:${sendStatusTag}:${
           ntMsg.recallTime || 0
         }:${elCount}:${emojiSig}`;
         if (this._isDuplicate(updateKey, 3000)) {
@@ -955,32 +962,59 @@ class InboundPipeline {
       let hit = null;
       let oneBotId = 0;
       try {
+        const hasRealNtMsgId = Boolean(ntMsg.msgId && String(ntMsg.msgId) !== "0");
+        const isUnconfirmedUpdate = hasUnconfirmedSendStatus(ntMsg);
         hit =
           this.messageIdStore?.resolveByNtKey?.(ntMsg.chatType, ntMsg.peerUid, ntMsg.msgId) ||
-          (ntMsg.msgId ? this.messageIdStore?.getByMsgId?.(ntMsg.msgId) : null) ||
-          (ntMsg.peerUid && ntMsg.msgSeq
-            ? this.messageIdStore?.getByPeerAndSeq?.(
-                ntMsg.chatType,
-                ntMsg.peerUid,
-                ntMsg.msgSeq
-              )
-            : null);
+          (hasRealNtMsgId ? this.messageIdStore?.getByMsgId?.(ntMsg.msgId) : null) ||
+          null;
+        if (!hit && !isUnconfirmedUpdate && ntMsg.peerUid && ntMsg.msgSeq) {
+          const seqHit =
+            this.messageIdStore?.getByPeerAndSeq?.(
+              ntMsg.chatType,
+              ntMsg.peerUid,
+              ntMsg.msgSeq
+            ) || null;
+          const seqHitMsgId = seqHit?.msgId ? String(seqHit.msgId) : "";
+          const canAttachBySeq =
+            seqHit &&
+            (!hasRealNtMsgId ||
+              !seqHitMsgId ||
+              seqHitMsgId === "0" ||
+              seqHitMsgId.startsWith("sent_") ||
+              seqHitMsgId.startsWith("seq_") ||
+              seqHitMsgId === String(seqHit.shortId) ||
+              seqHitMsgId === String(ntMsg.msgId));
+          if (canAttachBySeq) {
+            hit = seqHit;
+          }
+        }
         if (hit) {
           if (eventName === "onMsgInfoListUpdate" || Array.isArray(ntMsg.elements)) {
-            if (hit.rawMsg !== null && hit.rawMsg !== undefined) {
-              hit.rawMsg = ntMsg;
+            const incomingSeq =
+              ntMsg.msgSeq !== undefined && ntMsg.msgSeq !== null ? String(ntMsg.msgSeq) : "";
+            const hasConfirmedSeq =
+              !isUnconfirmedUpdate && Boolean(incomingSeq && incomingSeq !== "0");
+            const seqNeedsSync =
+              hasConfirmedSeq &&
+              (Boolean(hit.seqProvisional) || String(hit.msgSeq || "0") !== incomingSeq);
+            if (hit.rawMsg !== null && hit.rawMsg !== undefined && !seqNeedsSync) {
+              if (!isUnconfirmedUpdate || hasUnconfirmedSendStatus(hit.rawMsg)) {
+                hit.rawMsg = ntMsg;
+              }
             } else {
               this.messageIdStore?.register?.(
-                ntMsg.msgId,
+                ntMsg.msgId || hit.msgId,
                 {
-                  chatType: Number(ntMsg.chatType || 1),
-                  peerUid: String(ntMsg.peerUid || ""),
-                  guildId: String(ntMsg.guildId || ""),
+                  chatType: Number(ntMsg.chatType || hit.chatType || 1),
+                  peerUid: String(ntMsg.peerUid || hit.peerUid || ""),
+                  guildId: String(ntMsg.guildId || hit.peer?.guildId || ""),
                 },
                 ntMsg.msgSeq,
                 {
                   ...(ntMsg.senderUin ? { senderUin: String(ntMsg.senderUin) } : {}),
                   ...(ntMsg.senderUid ? { senderUid: String(ntMsg.senderUid) } : {}),
+                  provisionalSeq: isUnconfirmedUpdate,
                   rawMsg: ntMsg,
                 }
               );
