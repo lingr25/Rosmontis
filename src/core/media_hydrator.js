@@ -999,7 +999,7 @@ class MediaHydrator {
 
     const rkeyBudgetMs =
       !st && hasRkeyFallbackUrl && !ctx.skipRemoteDownload
-        ? Math.max(ctx.remainingRemoteBudgetMs(8000), ctx.inVisit ? 2500 : 0)
+        ? Math.max(ctx.remainingRemoteBudgetMs(8000), ctx.inVisit ? 4500 : 0)
         : 0;
     if (!st && rkeyBudgetMs > 150 && hasRkeyFallbackUrl && this.host._isNtReady()) {
       try {
@@ -1024,7 +1024,15 @@ class MediaHydrator {
           }
         }
       } catch (err) {
-        this.host.logger?.debug?.("inbound-rkey", err);
+        const errMsg = String(err?.message || err || "unknown").replace(
+          /([?&]rkey=)[^&\s]+/gi,
+          "$1***"
+        );
+        this.host.logger?.warnThrottled?.(
+          `richmedia-rkey-fail:${ctx.inVisit ? "visit" : "msg"}`,
+          `RKey fallback download failed (msgId=${ntMsg.msgId || "0"}, el=${el.elementId || "0"}, budget=${rkeyBudgetMs}ms): ${errMsg}`,
+          5000
+        );
       }
     }
 

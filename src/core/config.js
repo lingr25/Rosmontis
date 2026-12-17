@@ -517,7 +517,7 @@ function loadBridgeConfig(customConfigDir) {
 
   defaultConfig.forwardMediaHydrationBudgetMs = _resolvePositiveIntWithDefault(
     loadedRaw.forwardMediaHydrationBudgetMs,
-    3500,
+    15000,
     "FORWARD_MEDIA_HYDRATION_BUDGET_MS"
   );
 

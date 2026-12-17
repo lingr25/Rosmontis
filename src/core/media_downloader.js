@@ -33,6 +33,9 @@ const HEADER_PEEK_BYTES = 65536;
  * @property {any} [agent]
  * @property {Function} [lookup]
  * @property {Function} [dnsLookup]
+ * @property {number} [family]
+ * @property {boolean} [autoSelectFamily]
+ * @property {number} [autoSelectFamilyAttemptTimeout]
  * @property {string} [tempDir]
  * @property {string} [preferredExt]
  * @property {string} [preferredName]
@@ -319,6 +322,15 @@ function _openMediaHttpStream(urlStr, timeoutMs, redirectsLeft, options, maxMedi
       );
     }
 
+    const defaultAttemptTimeout = Math.max(
+      250,
+      Math.min(1200, Math.max(250, Math.floor(timeoutMs * 0.6)))
+    );
+    const attemptTimeout =
+      Number(options.autoSelectFamilyAttemptTimeout) >= 10
+        ? Math.floor(Number(options.autoSelectFamilyAttemptTimeout))
+        : defaultAttemptTimeout;
+
     /** @type {Record<string, any>} */
     const reqOpts = {
       headers: {
@@ -326,7 +338,14 @@ function _openMediaHttpStream(urlStr, timeoutMs, redirectsLeft, options, maxMedi
       },
       timeout: timeoutMs,
       agent: options.agent !== undefined ? options.agent : false,
+      autoSelectFamilyAttemptTimeout: attemptTimeout,
     };
+    if (options.family === 4 || options.family === 6) {
+      reqOpts.family = options.family;
+    }
+    if (options.autoSelectFamily !== undefined) {
+      reqOpts.autoSelectFamily = Boolean(options.autoSelectFamily);
+    }
     if (!allowPrivateUrls || typeof options.lookup === "function" || typeof options.dnsLookup === "function") {
       reqOpts.lookup = createSsrfSafeLookup(options, allowPrivateUrls);
     }

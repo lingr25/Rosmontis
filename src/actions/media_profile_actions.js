@@ -1011,9 +1011,10 @@ const ACTION_HANDLERS = {
   unlike_qzone: handleWebCredentialOrQzoneAction,
   comment_qzone: handleWebCredentialOrQzoneAction,
 
-  async get_rkey() {
+  async get_rkey(p = {}) {
     try {
-      const ssoRkeys = await getOneBotRKeyList(this);
+      const forceRefresh = Boolean(p?.force_refresh || p?.forceRefresh || p?.refresh);
+      const ssoRkeys = await getOneBotRKeyList(this, forceRefresh ? { forceRefresh: true } : undefined);
       if (Array.isArray(ssoRkeys) && ssoRkeys.length > 0) {
         return { rkeys: ssoRkeys };
       }

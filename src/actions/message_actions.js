@@ -1110,10 +1110,10 @@ const ACTION_HANDLERS = {
     const msgList = Array.isArray(res?.msgList) ? res.msgList : [];
     const totalHydrationBudgetMs = Math.max(
       200,
-      Number(this.config?.forwardMediaHydrationBudgetMs ?? 5000) || 5000
+      Number(this.config?.forwardMediaHydrationBudgetMs ?? 15000) || 15000
     );
     const hydrationDeadlineMs = Date.now() + totalHydrationBudgetMs;
-    const perNodeAttemptMs = Math.min(3000, totalHydrationBudgetMs);
+    const perNodeAttemptMs = Math.min(6000, totalHydrationBudgetMs);
     const messages = [];
     for (const m of msgList) {
       try {
