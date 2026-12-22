@@ -1331,8 +1331,6 @@ const ACTION_HANDLERS = {
       }
     }
     if (peer && peer.peerUid) {
-      const peerKey = `${peer.chatType}:${peer.peerUid}:${peer.guildId || ""}`;
-      this.sessionController.scheduler.cancelPeerReaction(peerKey);
       await this.simulateHumanSession({
         chatType: peer.chatType,
         peerUid: peer.peerUid,
@@ -1357,14 +1355,19 @@ const ACTION_HANDLERS = {
     const peerKey = `${peer.chatType}:${peer.peerUid}:${peer.guildId || ""}`;
     this.sessionController.scheduler.cancelPeerReaction(peerKey);
     const eventType = Number(p.event_type ?? 1);
-    await this.simulateHumanSession({
+    const directTypingInvoker = this.rendererIpc?.getDirectTypingInvoker?.() || undefined;
+    const simRes = await this.simulateHumanSession({
       chatType: peer.chatType,
       peerUid: peer.peerUid,
       guildId: peer.guildId || "",
       markRead: true,
       sendTyping: true,
       eventType,
+      ...(directTypingInvoker ? { directTypingInvoker } : {}),
     });
+    if (simRes && typeof simRes === "object" && simRes.sendTypingResult && typeof simRes.sendTypingResult === "object") {
+      return simRes.sendTypingResult;
+    }
     return {};
   },
 

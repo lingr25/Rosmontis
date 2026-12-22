@@ -448,6 +448,13 @@ class HumanSessionController {
     if (shouldSendTyping && effEventType === 1 && res?.sendTyping !== false) {
       setBoundedMap(this.recentTypingByPeer, peerKey, Date.now());
     }
+    if (res?.sendTypingError) {
+      this.logger?.warnThrottled?.(
+        "session.sendShowInputStatusReq",
+        `sendShowInputStatusReq failed: ${String(res.sendTypingError).slice(0, 200)}`,
+        60000
+      );
+    }
     this.touchActivity();
     return res;
   }
@@ -491,7 +498,9 @@ class HumanSessionController {
       Boolean(opts?.markRead) && now - (this.recentReadByPeer.get(peerKey) || 0) >= dedupeMs;
     const shouldSendTyping =
       Boolean(opts?.sendTyping && peer.chatType === 1) &&
-      (effEventType !== 1 || now - (this.recentTypingByPeer.get(peerKey) || 0) >= dedupeMs);
+      (Boolean(opts?.bypassTypingDedupe) ||
+        effEventType !== 1 ||
+        now - (this.recentTypingByPeer.get(peerKey) || 0) >= dedupeMs);
     const delaySpec =
       opts?.readToTypingDelayMs !== undefined
         ? opts.readToTypingDelayMs
@@ -538,14 +547,43 @@ class HumanSessionController {
       }
     }
 
+    const directTypingInvoker =
+      typeof opts?.directTypingInvoker === "function" ? opts.directTypingInvoker : null;
     if (this._canInvokeRenderer()) {
       try {
+        const ipcOpts = directTypingInvoker
+          ? { ...effectiveOpts, sendTyping: false, readToTypingDelayMs: 0 }
+          : effectiveOpts;
         const res = await this._invokeRendererCommand(
           "simulateSession",
-          { opts: effectiveOpts },
+          { opts: ipcOpts },
           10000
         );
         if (res && typeof res === "object" && ("enterOrExitAio" in res || "alreadyInAio" in res)) {
+          if (directTypingInvoker && shouldSendTyping) {
+            if (shouldMarkRead && res.markRead !== false && readToTypingDelayMs > 0) {
+              await this.scheduler.sleepUnref(readToTypingDelayMs);
+            }
+            try {
+              const typingRes = await directTypingInvoker(peer, effEventType);
+              res.sendTypingResult = typingRes;
+              if (
+                typingRes &&
+                typeof typingRes === "object" &&
+                typeof typingRes.result === "number" &&
+                typingRes.result !== 0
+              ) {
+                res.sendTyping = false;
+                res.sendTypingError = `result=${typingRes.result}${typingRes.errMsg ? ` errMsg=${typingRes.errMsg}` : ""}`;
+              } else {
+                res.sendTyping = true;
+              }
+            } catch (typingErr) {
+              res.sendTyping = false;
+              res.sendTypingError = String(typingErr?.message || typingErr);
+              this.logger?.debug?.("session_controller.directTyping", typingErr);
+            }
+          }
           return this._commitActivatedState({
             peer,
             peerKey,

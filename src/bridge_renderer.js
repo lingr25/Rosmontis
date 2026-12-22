@@ -1014,7 +1014,7 @@ function installRendererBridge(targetWindow, options = {}) {
       const lastTypingAt = sessionState.lastTypingAtByPeer.get(peerKey) || 0;
       if (bypassDedupe || effEventType !== 1 || Date.now() - lastTypingAt >= dedupeWindowMs) {
         try {
-          await invokeNtApi(
+          const typingRes = await invokeNtApi(
             "nodeIKernelMsgService/sendShowInputStatusReq",
             [
               {
@@ -1026,12 +1026,25 @@ function installRendererBridge(targetWindow, options = {}) {
             ],
             SESSION_STEP_TIMEOUT_MS
           );
-          steps.sendTyping = true;
-          if (effEventType === 1) {
-            setBoundedMap(sessionState.lastTypingAtByPeer, peerKey, Date.now());
+          steps.sendTypingResult = typingRes;
+          if (
+            typingRes &&
+            typeof typingRes === "object" &&
+            typeof typingRes.result === "number" &&
+            typingRes.result !== 0
+          ) {
+            steps.sendTyping = false;
+            steps.sendTypingError = `result=${typingRes.result}${typingRes.errMsg ? ` errMsg=${typingRes.errMsg}` : ""}`;
+          } else {
+            steps.sendTyping = true;
+            if (effEventType === 1) {
+              setBoundedMap(sessionState.lastTypingAtByPeer, peerKey, Date.now());
+            }
           }
         } catch (err) {
           rethrowIfBridgeUnavailable(err);
+          steps.sendTyping = false;
+          steps.sendTypingError = String(err?.message || err);
           reportDiag("session.sendShowInputStatusReq", err);
         }
       } else {

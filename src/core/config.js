@@ -548,6 +548,18 @@ function loadBridgeConfig(customConfigDir) {
     "AUTO_READ_REACTION_DELAY_MS"
   );
 
+  defaultConfig.autoTypeKeepaliveIntervalMs = _resolveDelaySpecWithDefault(
+    loadedRaw.autoTypeKeepaliveIntervalMs,
+    [4500, 6800],
+    "AUTO_TYPE_KEEPALIVE_INTERVAL_MS"
+  );
+
+  defaultConfig.autoTypeMaxDurationMs = _resolveNonNegativeNumberWithDefault(
+    loadedRaw.autoTypeMaxDurationMs,
+    20000,
+    "AUTO_TYPE_MAX_DURATION_MS"
+  );
+
   defaultConfig.aioSwitchCooldownMs = _resolveNonNegativeNumberWithDefault(
     loadedRaw.aioSwitchCooldownMs,
     800,

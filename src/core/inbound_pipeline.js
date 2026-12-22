@@ -1657,12 +1657,20 @@ class InboundPipeline {
     ) {
       const peerUid = String(ntMsg.peerUid);
       const peerKey = `1:${peerUid}:`;
-      this.bridge.sessionController?.scheduler.schedulePrivateRecvReaction(
+      const sessionController = this.bridge.sessionController;
+      const keepaliveIntervalSpec =
+        this.config?.autoTypeKeepaliveIntervalMs !== undefined
+          ? this.config.autoTypeKeepaliveIntervalMs
+          : [4500, 6800];
+      const keepaliveMaxDurationMs = Number(this.config?.autoTypeMaxDurationMs ?? 20000);
+      const directTypingInvoker =
+        this.bridge.rendererIpc?.getDirectTypingInvoker?.() || undefined;
+      sessionController?.scheduler.schedulePrivateRecvReaction(
         peerKey,
         this.config?.autoReadReactionDelayMs ?? [500, 1800],
-        () =>
-          this.bridge
-            .simulateHumanSession?.({
+        async () => {
+          try {
+            const res = await this.bridge.simulateHumanSession?.({
               chatType: 1,
               peerUid,
               guildId: "",
@@ -1670,10 +1678,55 @@ class InboundPipeline {
               sendTyping: true,
               eventType: 1,
               advisory: true,
-            })
-            ?.catch?.((/** @type {any} */ err) => {
-              this.logger?.debug?.("inbound", err);
-            })
+              ...(directTypingInvoker ? { directTypingInvoker } : {}),
+            });
+            if (res?.skippedByCooldown || res?.sendTyping === false) {
+              return false;
+            }
+            return true;
+          } catch (err) {
+            this.logger?.debug?.("inbound", err);
+            return false;
+          }
+        },
+        keepaliveMaxDurationMs > 0
+          ? {
+              intervalSpec: keepaliveIntervalSpec,
+              maxDurationMs: keepaliveMaxDurationMs,
+              onKeepalive: async () => {
+                // Never steal AIO focus from an active outbound send or another peer's window.
+                if (sessionController?.scheduler?.isBusy?.()) {
+                  return false;
+                }
+                if (
+                  sessionController?.activeAioPeerKey &&
+                  sessionController.activeAioPeerKey !== peerKey
+                ) {
+                  return false;
+                }
+                try {
+                  const res = await this.bridge.simulateHumanSession?.({
+                    chatType: 1,
+                    peerUid,
+                    guildId: "",
+                    markRead: false,
+                    sendTyping: true,
+                    eventType: 1,
+                    advisory: true,
+                    bypassTypingDedupe: true,
+                    ...(directTypingInvoker ? { directTypingInvoker } : {}),
+                  });
+                  if (res?.skippedByCooldown || res?.sendTyping === false) {
+                    return false;
+                  }
+                  return true;
+                } catch (err) {
+                  this.logger?.debug?.("inbound.typingKeepalive", err);
+                  return false;
+                }
+              },
+            }
+          : null
       );
     }
   }

@@ -143,6 +143,8 @@
  * @property {boolean} [allowExternalHttp]
  * @property {boolean} [autoReadAndTypeOnPrivateRecv]
  * @property {DelaySpec} [autoReadReactionDelayMs]
+ * @property {DelaySpec} [autoTypeKeepaliveIntervalMs]
+ * @property {number} [autoTypeMaxDurationMs]
  * @property {number} [aioSwitchCooldownMs]
  * @property {boolean} [enforceSwitchCooldownOnSend]
  * @property {number} [outboundQueueTimeoutMs]
@@ -437,6 +439,7 @@
  * Optional per-call dispatch hints accepted by `invokeNt`.
  * @typedef {object} InvokeNtOptions
  * @property {boolean} [preferMainProcess]
+ * @property {boolean} [preferTier3]
  * @property {number} [timeoutMs]
  */
 

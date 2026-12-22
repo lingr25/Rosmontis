@@ -226,7 +226,11 @@ class NtqqOneBotBridge extends EventEmitter {
 
   // Public Lifecycle & Subsystem Entrypoints
   /** @param {Record<string, any>} [opts] */
-  simulateHumanSession(opts) { return this.sessionController.simulate(opts); }
+  simulateHumanSession(opts) {
+    const directTypingInvoker =
+      opts?.sendTyping && !opts.directTypingInvoker ? this.rendererIpc?.getDirectTypingInvoker?.() : null;
+    return this.sessionController.simulate(directTypingInvoker ? { ...opts, directTypingInvoker } : opts);
+  }
   /** @param {Record<string, any>} [opts] */
   leaveHumanSession(opts) { return this.sessionController.leave(opts); }
 

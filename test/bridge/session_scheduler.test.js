@@ -338,6 +338,78 @@ test("Full private-chat causal timeline, CausalSessionScheduler peer-affinity & 
         "Advisory auto-read reaction must skip switching when another peer just switched within aioSwitchCooldownMs"
       );
       assert.strictEqual(calls.length, 0);
+
+      // (d) Continuous typing keepalive: re-emits typing without re-marking read, stops on send_private_msg,
+      //     yields immediately if another peer takes AIO, and respects autoTypeMaxDurationMs cap.
+      bridge.config.autoReadReactionDelayMs = 20;
+      bridge.config.autoTypeKeepaliveIntervalMs = 45;
+      bridge.config.autoTypeMaxDurationMs = 170;
+      bridge.sessionController.recentReadByPeer.clear();
+      bridge.sessionController.recentTypingByPeer.clear();
+      bridge.sessionController.scheduler.lastSwitchAt = Date.now() - 1000;
+      calls.length = 0;
+
+      await pushPrivRecv("ka_1", "u_priv_1", "100020002", "think for a bit");
+      await new Promise((r) => setTimeout(r, 130));
+      const kaReads = calls.filter((c) => c.cmd === "nodeIKernelMsgService/setMsgRead");
+      const kaTypings = calls.filter((c) => c.cmd === "nodeIKernelMsgService/sendShowInputStatusReq");
+      assert.strictEqual(kaReads.length, 1, "Keepalive must only mark read on initial trigger");
+      assert.ok(
+        kaTypings.length >= 2,
+        `Keepalive must re-emit sendShowInputStatusReq while waiting (got ${kaTypings.length})`
+      );
+      assert.strictEqual(
+        bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+        true
+      );
+
+      // Outbound send_private_msg cancels keepalive immediately
+      const beforeSendTypings = kaTypings.length;
+      await bridge.handleOneBotAction("send_private_msg", {
+        user_id: 100020002,
+        message: "回复完成，停止续发",
+      });
+      assert.strictEqual(
+        bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+        false,
+        "send_private_msg must immediately cancel active typing keepalive"
+      );
+      await new Promise((r) => setTimeout(r, 90));
+      const afterSendTypings = calls.filter(
+        (c) => c.cmd === "nodeIKernelMsgService/sendShowInputStatusReq"
+      ).length;
+      assert.strictEqual(
+        afterSendTypings,
+        beforeSendTypings,
+        "Cancelled keepalive must never fire after send_private_msg"
+      );
+
+      // Keepalive yields and stops if another peer (group) takes active AIO
+      bridge.sessionController.recentReadByPeer.clear();
+      bridge.sessionController.recentTypingByPeer.clear();
+      bridge.sessionController.scheduler.lastSwitchAt = Date.now() - 1000;
+      calls.length = 0;
+      await pushPrivRecv("ka_yield", "u_priv_1", "100020002", "wait then group interrupts");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(
+        bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+        true
+      );
+      await bridge.handleOneBotAction("send_group_msg", {
+        group_id: 999888,
+        message: "群聊抢占窗口",
+      });
+      calls.length = 0;
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(
+        calls.some((c) => c.cmd === "nodeIKernelMsgService/sendShowInputStatusReq"),
+        false,
+        "Keepalive must yield without stealing AIO back from active group chat"
+      );
+      assert.strictEqual(
+        bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+        false
+      );
     } finally {
       clearInterval(keepAlive);
       await bridge.stopServers();

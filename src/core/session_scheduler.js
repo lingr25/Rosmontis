@@ -95,8 +95,33 @@ class CausalSessionScheduler {
     this._activeTimers = new Set();
     /** @type {Set<{ timer: NodeJS.Timeout | null, resolve: () => void }>} */
     this._activeSleeps = new Set();
-    /** @type {Map<string, { peerKey: string, timer: NodeJS.Timeout | null, delayMs: number }>} */
+    /** @type {Map<string, { peerKey: string, timer: NodeJS.Timeout | null, delayMs: number, cancelled: boolean }>} */
     this._peerReactions = new Map();
+    /** @type {Map<string, { peerKey: string, timer: NodeJS.Timeout | null, cancelled: boolean }>} */
+    this._typingKeepalives = new Map();
+  }
+
+  /**
+   * Returns true when another session task currently holds or waits on the AIO lock.
+   * @returns {boolean}
+   */
+  isBusy() {
+    return Boolean(this._locked || this._queue.length > 0);
+  }
+
+  /**
+   * Lazily initializes `_typingKeepalives` so stateful hot-reload upgrades on existing
+   * `CausalSessionScheduler` instances never hit `undefined`.
+   */
+  _ensureTypingKeepalives() {
+    if (!(this._typingKeepalives instanceof Map)) {
+      this._typingKeepalives = new Map();
+    }
+    return this._typingKeepalives;
+  }
+
+  get activeTypingKeepaliveCount() {
+    return this._ensureTypingKeepalives().size;
   }
 
   _ensureStats() {
@@ -519,10 +544,17 @@ class CausalSessionScheduler {
   }
 
   /**
-   * Coalesces rapid incoming private messages per `peerKey` into a single delayed reaction.
+   * Coalesces rapid incoming private messages per `peerKey` into a single delayed reaction,
+   * optionally followed by jittered keepalive callbacks until cancelled or `maxDurationMs` elapses.
+   *
+   * @param {string} peerKey
+   * @param {any} delaySpec
+   * @param {(peerKey: string) => any} [callback]
+   * @param {{ intervalSpec?: any, maxDurationMs?: number, onKeepalive?: (peerKey: string) => any } | null} [keepaliveOpts]
    */
-  schedulePrivateRecvReaction(peerKey, delaySpec, callback) {
+  schedulePrivateRecvReaction(peerKey, delaySpec, callback, keepaliveOpts = null) {
     if (typeof delaySpec === "function") {
+      keepaliveOpts = /** @type {any} */ (callback) || null;
       callback = delaySpec;
       delaySpec = undefined;
     }
@@ -537,15 +569,77 @@ class CausalSessionScheduler {
       delaySpec !== undefined && delaySpec !== null ? delaySpec : this.defaultPrivateRecvDelay;
     const delayMs = this.computeDelayMs(effectiveSpec, 500);
 
-    /** @type {{ peerKey: string, timer: NodeJS.Timeout | null, delayMs: number }} */
-    const entry = { peerKey: key, timer: null, delayMs };
+    const keepaliveFn =
+      keepaliveOpts && typeof keepaliveOpts.onKeepalive === "function"
+        ? keepaliveOpts.onKeepalive
+        : null;
+    const rawMaxDur = Number(keepaliveOpts?.maxDurationMs ?? 0);
+    const maxDurationMs =
+      keepaliveFn && Number.isFinite(rawMaxDur) && rawMaxDur > 0 ? Math.floor(rawMaxDur) : 0;
+    const intervalSpec = keepaliveOpts?.intervalSpec;
+
+    /** @type {{ peerKey: string, timer: NodeJS.Timeout | null, delayMs: number, cancelled: boolean }} */
+    const entry = { peerKey: key, timer: null, delayMs, cancelled: false };
+
+    /**
+     * @param {number} startedAt
+     */
+    const scheduleNextKeepalive = (startedAt) => {
+      if (entry.cancelled || !keepaliveFn || maxDurationMs <= 0) {
+        return;
+      }
+      const nextDelayMs = this.computeDelayMs(intervalSpec, 0);
+      if (nextDelayMs <= 0 || Date.now() - startedAt + nextDelayMs > maxDurationMs) {
+        return;
+      }
+      /** @type {{ peerKey: string, timer: NodeJS.Timeout | null, cancelled: boolean }} */
+      const kaEntry = { peerKey: key, timer: null, cancelled: false };
+      const keepalives = this._ensureTypingKeepalives();
+      const kaTimer = setTimeout(() => {
+        this._activeTimers.delete(kaTimer);
+        kaEntry.timer = null;
+        if (keepalives.get(key) === kaEntry) {
+          keepalives.delete(key);
+        }
+        if (entry.cancelled || kaEntry.cancelled) {
+          return;
+        }
+        Promise.resolve()
+          .then(() => keepaliveFn(key))
+          .then((keepGoing) => {
+            if (entry.cancelled || kaEntry.cancelled || keepGoing === false) {
+              return;
+            }
+            scheduleNextKeepalive(startedAt);
+          })
+          .catch((err) => {
+            this._logger?.debug?.("session_scheduler.privateTypingKeepalive", err);
+          });
+      }, nextDelayMs);
+      if (typeof kaTimer.unref === "function") kaTimer.unref();
+      kaEntry.timer = kaTimer;
+      this._activeTimers.add(kaTimer);
+      keepalives.set(key, kaEntry);
+    };
+
     const timer = setTimeout(() => {
       this._activeTimers.delete(timer);
+      entry.timer = null;
       if (this._peerReactions.get(key) === entry) {
         this._peerReactions.delete(key);
       }
+      if (entry.cancelled) {
+        return;
+      }
+      const startedAt = Date.now();
       Promise.resolve()
         .then(() => callback(key))
+        .then((initialResult) => {
+          if (entry.cancelled || initialResult === false || !keepaliveFn || maxDurationMs <= 0) {
+            return;
+          }
+          scheduleNextKeepalive(startedAt);
+        })
         .catch((err) => {
           // Swallow unhandled reaction callback errors to prevent timer rejection crashes
           this._logger?.debug?.("session_scheduler.privateRecvReaction", err);
@@ -568,26 +662,59 @@ class CausalSessionScheduler {
     return this._peerReactions.has(String(peerKey || ""));
   }
 
+  hasActiveTypingKeepalive(peerKey) {
+    return this._ensureTypingKeepalives().has(String(peerKey || ""));
+  }
+
   cancelPeerReaction(peerKey) {
     const key = peerKey ? String(peerKey) : "";
+    let cancelledAny = false;
     const entry = this._peerReactions.get(key);
-    if (!entry) return false;
-    if (entry.timer) {
-      clearTimeout(entry.timer);
-      this._activeTimers.delete(entry.timer);
+    if (entry) {
+      entry.cancelled = true;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        this._activeTimers.delete(entry.timer);
+        entry.timer = null;
+      }
+      this._peerReactions.delete(key);
+      cancelledAny = true;
     }
-    this._peerReactions.delete(key);
-    return true;
+    const keepalives = this._ensureTypingKeepalives();
+    const kaEntry = keepalives.get(key);
+    if (kaEntry) {
+      kaEntry.cancelled = true;
+      if (kaEntry.timer) {
+        clearTimeout(kaEntry.timer);
+        this._activeTimers.delete(kaEntry.timer);
+        kaEntry.timer = null;
+      }
+      keepalives.delete(key);
+      cancelledAny = true;
+    }
+    return cancelledAny;
   }
 
   cancelAllReactions() {
     for (const entry of this._peerReactions.values()) {
+      entry.cancelled = true;
       if (entry.timer) {
         clearTimeout(entry.timer);
         this._activeTimers.delete(entry.timer);
+        entry.timer = null;
       }
     }
     this._peerReactions.clear();
+    const keepalives = this._ensureTypingKeepalives();
+    for (const kaEntry of keepalives.values()) {
+      kaEntry.cancelled = true;
+      if (kaEntry.timer) {
+        clearTimeout(kaEntry.timer);
+        this._activeTimers.delete(kaEntry.timer);
+        kaEntry.timer = null;
+      }
+    }
+    keepalives.clear();
   }
 
   /**

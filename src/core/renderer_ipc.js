@@ -1337,6 +1337,35 @@ class RendererIpcController {
   }
 
   /**
+   * Returns a Tier 3 positional typing invoker when Linux QQNT `wrapperSession.getMsgService()`
+   * exposes `sendShowInputStatusReq` directly (Tier 1 IPC object unpacking silently no-ops on 3.2.32).
+   * @returns {((peer: any, effEventType: number) => Promise<any>) | null}
+   */
+  getDirectTypingInvoker() {
+    const cs = this.capturedServices;
+    const session =
+      cs?.wrapperSession ||
+      cs?.ntStore?.wrapperSession ||
+      cs?.ntStore?.session ||
+      cs?.ntSessionManager?.ntStore?.wrapperSession ||
+      cs?.ntSessionManager?.ntStore?.session;
+    const msgSvc =
+      session && typeof session.getMsgService === "function" ? session.getMsgService() : null;
+    if (!msgSvc || typeof msgSvc.sendShowInputStatusReq !== "function") return null;
+    return (peer, effEventType) => {
+      const chatType = Number(peer?.chatType || 1);
+      const eventType = Number(effEventType ?? 1);
+      const peerUid = String(peer?.peerUid || "");
+      return this.invokeNt(
+        "nodeIKernelMsgService/sendShowInputStatusReq",
+        { chatType, eventType, peerUid },
+        [chatType, eventType, peerUid],
+        { preferTier3: true }
+      );
+    };
+  }
+
+  /**
    * 3-tier NTQQ invocation.
    *
    * Fallback policy:
@@ -1353,7 +1382,7 @@ class RendererIpcController {
    * @param {string} cmd
    * @param {Record<string, any>} [payload={}]
    * @param {any[] | null} [positionalArgs=null]
-   * @param {{ preferMainProcess?: boolean, timeoutMs?: number } | null} [invokeOptions=null]
+   * @param {{ preferMainProcess?: boolean, preferTier3?: boolean, timeoutMs?: number } | null} [invokeOptions=null]
    * @returns {Promise<any>}
    */
   async invokeNt(cmd, payload = {}, positionalArgs = null, invokeOptions = null) {
@@ -1396,6 +1425,34 @@ class RendererIpcController {
       );
       if (directRes.handled) {
         return directRes.value;
+      }
+    }
+
+    const preferTier3 =
+      Boolean(invokeOptions && invokeOptions.preferTier3) ||
+      cmd === "nodeIKernelMsgService/sendShowInputStatusReq";
+    if (preferTier3 && Array.isArray(positionalArgs) && cmd.includes("/")) {
+      const session =
+        this.capturedServices?.wrapperSession ||
+        this.capturedServices?.ntStore?.wrapperSession ||
+        this.capturedServices?.ntStore?.session ||
+        this.capturedServices?.ntSessionManager?.ntStore?.wrapperSession ||
+        this.capturedServices?.ntSessionManager?.ntStore?.session;
+      if (session) {
+        const [serviceName, methodName] = cmd.split("/");
+        const getterName = SERVICE_GETTER_MAP[serviceName];
+        if (getterName && typeof session[getterName] === "function") {
+          try {
+            const svc = session[getterName]();
+            if (svc && typeof svc[methodName] === "function") {
+              const res = await svc[methodName](...positionalArgs);
+              this._recordInvokeTier(cmd, 3, errors, { intentionalDirect: true });
+              return res;
+            }
+          } catch (e) {
+            if (stopAfterDispatchedFailure(e)) throw e;
+          }
+        }
       }
     }
 
