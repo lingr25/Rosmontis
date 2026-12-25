@@ -1665,11 +1665,15 @@ class InboundPipeline {
       const keepaliveMaxDurationMs = Number(this.config?.autoTypeMaxDurationMs ?? 20000);
       const directTypingInvoker =
         this.bridge.rendererIpc?.getDirectTypingInvoker?.() || undefined;
+      let usedDirectFastPath = false;
+      let reactionActivationSeq = -1;
       sessionController?.scheduler.schedulePrivateRecvReaction(
         peerKey,
         this.config?.autoReadReactionDelayMs ?? [500, 1800],
         async () => {
           try {
+            const curDirectInvoker =
+              this.bridge.rendererIpc?.getDirectTypingInvoker?.() || directTypingInvoker;
             const res = await this.bridge.simulateHumanSession?.({
               chatType: 1,
               peerUid,
@@ -1678,11 +1682,13 @@ class InboundPipeline {
               sendTyping: true,
               eventType: 1,
               advisory: true,
-              ...(directTypingInvoker ? { directTypingInvoker } : {}),
+              ...(curDirectInvoker ? { directTypingInvoker: curDirectInvoker } : {}),
             });
             if (res?.skippedByCooldown || res?.sendTyping === false) {
               return false;
             }
+            usedDirectFastPath = Boolean(res?.directTypingFastPath);
+            reactionActivationSeq = Number(sessionController?.aioActivationSeq || 0);
             return true;
           } catch (err) {
             this.logger?.debug?.("inbound", err);
@@ -1700,11 +1706,15 @@ class InboundPipeline {
                 }
                 if (
                   sessionController?.activeAioPeerKey &&
-                  sessionController.activeAioPeerKey !== peerKey
+                  sessionController.activeAioPeerKey !== peerKey &&
+                  (!usedDirectFastPath ||
+                    Number(sessionController.aioActivationSeq || 0) !== reactionActivationSeq)
                 ) {
                   return false;
                 }
                 try {
+                  const curDirectInvoker =
+                    this.bridge.rendererIpc?.getDirectTypingInvoker?.() || directTypingInvoker;
                   const res = await this.bridge.simulateHumanSession?.({
                     chatType: 1,
                     peerUid,
@@ -1714,10 +1724,19 @@ class InboundPipeline {
                     eventType: 1,
                     advisory: true,
                     bypassTypingDedupe: true,
-                    ...(directTypingInvoker ? { directTypingInvoker } : {}),
+                    ...(curDirectInvoker ? { directTypingInvoker: curDirectInvoker } : {}),
                   });
                   if (res?.skippedByCooldown || res?.sendTyping === false) {
                     return false;
+                  }
+                  if (!res?.directTypingFastPath) {
+                    usedDirectFastPath = false;
+                  }
+                  if (
+                    !res?.directTypingFastPath ||
+                    sessionController?.activeAioPeerKey === peerKey
+                  ) {
+                    reactionActivationSeq = Number(sessionController?.aioActivationSeq || 0);
                   }
                   return true;
                 } catch (err) {

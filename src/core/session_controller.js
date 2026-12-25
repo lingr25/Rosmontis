@@ -148,7 +148,12 @@ async function runCausalActivateSteps({
 
   if (shouldMarkRead) {
     try {
-      await invokeNt("nodeIKernelMsgService/setMsgRead", { peer }, [peer]);
+      await invokeNt(
+        "nodeIKernelMsgService/setMsgRead",
+        { peer },
+        [peer],
+        { timeoutMs: 3000 }
+      );
       didMarkRead = true;
     } catch (err) {
       // Best-effort read receipt in fallback session activation.
@@ -179,7 +184,8 @@ async function runCausalActivateSteps({
           eventType: resolvedEventType,
           peerUid: resolvedPeerUid,
         },
-        [resolvedChatType, resolvedEventType, resolvedPeerUid]
+        [resolvedChatType, resolvedEventType, resolvedPeerUid],
+        { timeoutMs: 3000 }
       );
       didSendTyping = true;
     } catch (err) {
@@ -233,6 +239,7 @@ class HumanSessionController {
     /** @type {any} */
     this.activeAioPeer = null;
     this.activeAioPeerKey = "";
+    this.aioActivationSeq = 0;
     this.windowFocused = false;
     this.interactionSeq = 0;
     /** @type {NodeJS.Timeout | null} */
@@ -313,6 +320,7 @@ class HumanSessionController {
     this.scheduler.dispose();
     this.activeAioPeer = null;
     this.activeAioPeerKey = "";
+    this.aioActivationSeq = 0;
     this.windowFocused = false;
     this.recentReadByPeer.clear();
     this.recentTypingByPeer.clear();
@@ -444,6 +452,7 @@ class HumanSessionController {
     this.windowFocused = res?.focused !== undefined ? Boolean(res.focused) : true;
     this.activeAioPeer = peer;
     this.activeAioPeerKey = peerKey;
+    this.aioActivationSeq = (this.aioActivationSeq || 0) + 1;
     if (prevPeerKey !== this.activeAioPeerKey) {
       this.scheduler.recordSwitch(this.activeAioPeerKey);
     }
@@ -554,13 +563,16 @@ class HumanSessionController {
 
     const directTypingInvoker =
       typeof opts?.directTypingInvoker === "function" ? opts.directTypingInvoker : null;
-    if (directTypingInvoker && shouldSendTyping && this._canInvokeRenderer()) {
+    if (
+      directTypingInvoker &&
+      Boolean(opts?.sendTyping && peer.chatType === 1) &&
+      this._canInvokeRenderer()
+    ) {
       /** @type {Record<string, any>} */
       const directRes = {
         directTypingFastPath: true,
         alreadyInAio: prevPeerKey === peerKey,
         markRead: false,
-        sendTyping: false,
         focused: this.windowFocused,
       };
       if (shouldMarkRead) {
@@ -575,33 +587,37 @@ class HumanSessionController {
         } catch (readErr) {
           this.logger?.debug?.("session_controller.directMarkRead", readErr);
         }
-        if (directRes.markRead && readToTypingDelayMs > 0) {
+        if (directRes.markRead && shouldSendTyping && readToTypingDelayMs > 0) {
           await this.scheduler.sleepUnref(readToTypingDelayMs);
         }
       }
-      try {
-        const typingRes = await directTypingInvoker(peer, effEventType);
-        directRes.sendTypingResult = typingRes;
-        if (
-          typingRes &&
-          typeof typingRes === "object" &&
-          typeof typingRes.result === "number" &&
-          typingRes.result !== 0
-        ) {
+      if (shouldSendTyping) {
+        try {
+          const typingRes = await directTypingInvoker(peer, effEventType);
+          directRes.sendTypingResult = typingRes;
+          if (
+            typingRes &&
+            typeof typingRes === "object" &&
+            typeof typingRes.result === "number" &&
+            typingRes.result !== 0
+          ) {
+            directRes.sendTyping = false;
+            directRes.sendTypingError = `result=${typingRes.result}${typingRes.errMsg ? ` errMsg=${typingRes.errMsg}` : ""}`;
+          } else {
+            directRes.sendTyping = true;
+          }
+        } catch (typingErr) {
           directRes.sendTyping = false;
-          directRes.sendTypingError = `result=${typingRes.result}${typingRes.errMsg ? ` errMsg=${typingRes.errMsg}` : ""}`;
-        } else {
-          directRes.sendTyping = true;
+          directRes.sendTypingError = String(typingErr?.message || typingErr);
+          this.logger?.debug?.("session_controller.directTyping", typingErr);
         }
-      } catch (typingErr) {
-        directRes.sendTyping = false;
-        directRes.sendTypingError = String(typingErr?.message || typingErr);
-        this.logger?.debug?.("session_controller.directTyping", typingErr);
+      } else {
+        directRes.sendTypingSkipped = true;
       }
       if (shouldMarkRead && directRes.markRead) {
         setBoundedMap(this.recentReadByPeer, peerKey, Date.now());
       }
-      if (effEventType === 1 && directRes.sendTyping) {
+      if (effEventType === 1 && directRes.sendTyping === true) {
         setBoundedMap(this.recentTypingByPeer, peerKey, Date.now());
       }
       if (directRes.sendTypingError) {

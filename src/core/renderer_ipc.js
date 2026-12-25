@@ -1360,7 +1360,7 @@ class RendererIpcController {
         "nodeIKernelMsgService/sendShowInputStatusReq",
         { chatType, eventType, peerUid },
         [chatType, eventType, peerUid],
-        { preferTier3: true }
+        { preferTier3: true, timeoutMs: 3000 }
       );
     };
   }

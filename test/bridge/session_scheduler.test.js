@@ -569,3 +569,208 @@ test("Full private-chat causal timeline, CausalSessionScheduler peer-affinity & 
     }
   }
 });
+
+test("Tier 3 directTypingFastPath bypasses enterOrExitAio, forwards 3s session timeout cap, sustains keepalive across foreign activeAioPeerKey, and yields on new peer activation", async () => {
+  const ntCalls = [];
+  const tier3Typings = [];
+  const invokeSpyOpts = [];
+  let rendererSimCalls = 0;
+
+  const msgService = {
+    async sendShowInputStatusReq(chatType, eventType, peerUid) {
+      tier3Typings.push({ chatType, eventType, peerUid, at: Date.now() });
+      return { result: 0, errMsg: "" };
+    },
+  };
+
+  const bridge = new mainMod.NtqqOneBotBridge({
+    selfUin: "100010001",
+    selfUid: "u_rosmontis_self",
+    wrapperSession: {
+      getMsgService: () => msgService,
+    },
+    ntApi: new Proxy(
+      {},
+      {
+        get(_t, prop) {
+          if (typeof prop !== "string" || !prop.includes("/")) return undefined;
+          return async (payload) => {
+            ntCalls.push({ cmd: prop, payload, at: Date.now() });
+            if (prop === "nodeIKernelMsgService/sendMsg") {
+              return { result: 0, errMsg: "", msgId: `7710000000000000${ntCalls.length}` };
+            }
+            return { result: 0, errMsg: "" };
+          };
+        },
+      }
+    ),
+    config: {
+      selfUin: "100010001",
+      httpServers: [],
+      wsServers: [],
+      wsClients: [],
+      heartbeatIntervalMs: 0,
+      humanSimulation: true,
+      autoReadAndTypeOnPrivateRecv: true,
+      autoReadReactionDelayMs: 20,
+      autoTypeKeepaliveIntervalMs: 40,
+      autoTypeMaxDurationMs: 260,
+      humanReadToTypingDelayMs: 0,
+      aioSwitchCooldownMs: 0,
+      dedupeWindowMs: 5000,
+      aioIdleExitMs: 0,
+      focusIdleBlurMs: 0,
+      quietLogs: true,
+    },
+  });
+  bridge.uinUidStore.record("100020002", "u_priv_1");
+  bridge.activeWebContents = {
+    isDestroyed: () => false,
+    async executeJavaScript(js) {
+      if (String(js).includes("simulateHumanSessionFlow")) {
+        rendererSimCalls += 1;
+        return { enterOrExitAio: true, markRead: true, focused: true };
+      }
+      throw new Error("ROSMONTIS_BRIDGE_UNAVAILABLE: synthetic Tier 2/3 fallback");
+    },
+  };
+
+  const origInvokeNt = bridge.invokeNt.bind(bridge);
+  bridge.invokeNt = async (cmd, payload, positionalArgs, invokeOptions) => {
+    invokeSpyOpts.push({ cmd, invokeOptions: invokeOptions || null });
+    return origInvokeNt(cmd, payload, positionalArgs, invokeOptions);
+  };
+
+  const pushPrivRecv = (msgId, peerUid, uin, text) =>
+    bridge.inboundPipeline._handleKernelEvent("nodeIKernelMsgListener", "onRecvMsg", [
+      [
+        {
+          msgId,
+          msgSeq: msgId.replace(/\D+/g, "") || "1",
+          msgTime: String(Math.floor(Date.now() / 1000)),
+          chatType: 1,
+          msgType: 2,
+          peerUid,
+          senderUid: peerUid,
+          senderUin: uin,
+          sendNickName: "Friend",
+          elements: [{ elementType: 1, textElement: { content: text } }],
+        },
+      ],
+    ]);
+
+  try {
+    // 1. Activate a group session first so activeAioPeerKey stays on "2:999888:"
+    await bridge.handleOneBotAction("send_group_msg", {
+      group_id: 999888,
+      message: "先在群里发一条消息",
+    });
+    assert.strictEqual(bridge.sessionController.activeAioPeerKey, "2:999888:");
+    assert.strictEqual(rendererSimCalls, 1);
+
+    ntCalls.length = 0;
+    tier3Typings.length = 0;
+    invokeSpyOpts.length = 0;
+    rendererSimCalls = 0;
+
+    // 2. Incoming private message takes Tier 3 directTypingFastPath when renderer is live:
+    //    bypasses renderer simulateSession/enterOrExitAio, forwards 3s timeout cap on setMsgRead,
+    //    keeps activeAioPeerKey on "2:999888:", and sustains keepalive >= 2 ticks
+    await pushPrivRecv("t3_1", "u_priv_1", "100020002", "需要长思考的私聊问题");
+    await new Promise((r) => setTimeout(r, 125));
+
+    assert.strictEqual(
+      rendererSimCalls,
+      0,
+      "Tier 3 directTypingFastPath must bypass renderer simulateSession (enterOrExitAio)"
+    );
+    assert.strictEqual(
+      bridge.sessionController.activeAioPeerKey,
+      "2:999888:",
+      "Tier 3 directTypingFastPath must preserve existing activeAioPeerKey"
+    );
+    const readSpies = invokeSpyOpts.filter((c) => c.cmd === "nodeIKernelMsgService/setMsgRead");
+    assert.strictEqual(readSpies.length, 1);
+    assert.strictEqual(readSpies[0].invokeOptions?.timeoutMs, 3000);
+    assert.ok(
+      tier3Typings.length >= 2,
+      `Tier 3 typing keepalive must stay alive despite pre-existing foreign activeAioPeerKey (got ${tier3Typings.length})`
+    );
+    assert.strictEqual(
+      bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+      true
+    );
+
+    // 3. mark_msg_as_read on the SAME private peer must NOT break active keepalive
+    await bridge.handleOneBotAction("mark_private_msg_as_read", {
+      user_id: 100020002,
+    });
+    const countAfterSamePeerRead = tier3Typings.length;
+    await new Promise((r) => setTimeout(r, 65));
+    assert.ok(
+      tier3Typings.length > countAfterSamePeerRead,
+      "Keepalive must continue emitting after mark_private_msg_as_read on the same peer"
+    );
+
+    // 4. Subsequent outbound group send (even when group 999888 becomes active again) must bump
+    //    aioActivationSeq and make the private typing keepalive yield on its next tick
+    await bridge.handleOneBotAction("send_group_msg", {
+      group_id: 999888,
+      message: "再次在群里发消息抢占会话",
+    });
+    const countAtGroupInterrupt = tier3Typings.length;
+    await new Promise((r) => setTimeout(r, 75));
+    assert.strictEqual(
+      tier3Typings.length,
+      countAtGroupInterrupt,
+      "Tier 3 typing keepalive must yield once another peer activates AIO"
+    );
+    assert.strictEqual(
+      bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+      false
+    );
+
+    // 5. Also verify yield when activeAioPeerKey was ALREADY "2:999888:" before private recv AND group 999888 sends again
+    bridge.sessionController.recentReadByPeer.clear();
+    bridge.sessionController.recentTypingByPeer.clear();
+    tier3Typings.length = 0;
+    await pushPrivRecv("t3_same_grp", "u_priv_1", "100020002", "再次私聊提问");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(bridge.sessionController.activeAioPeerKey, "2:999888:");
+    assert.strictEqual(
+      bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+      true
+    );
+    await bridge.handleOneBotAction("send_group_msg", {
+      group_id: 999888,
+      message: "同群再次发送也必须让私聊续发让步",
+    });
+    const countAfterSameGroupSend = tier3Typings.length;
+    await new Promise((r) => setTimeout(r, 75));
+    assert.strictEqual(tier3Typings.length, countAfterSameGroupSend);
+    assert.strictEqual(
+      bridge.sessionController.scheduler.hasActiveTypingKeepalive("1:u_priv_1:"),
+      false
+    );
+
+    // 6. Rapid duplicate set_input_status within dedupeWindowMs stays on directTypingFastPath without simulateSession/enterOrExitAio
+    ntCalls.length = 0;
+    rendererSimCalls = 0;
+    bridge.sessionController.recentTypingByPeer.clear();
+    await bridge.handleOneBotAction("set_input_status", {
+      user_id: 100020002,
+      event_type: 1,
+    });
+    await bridge.handleOneBotAction("set_input_status", {
+      user_id: 100020002,
+      event_type: 1,
+    });
+    assert.strictEqual(
+      rendererSimCalls,
+      0,
+      "Deduped set_input_status on Tier 3 must stay on directTypingFastPath instead of falling through to simulateSession"
+    );
+  } finally {
+    await bridge.stopServers();
+  }
+});

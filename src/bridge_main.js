@@ -106,7 +106,8 @@ class NtqqOneBotBridge extends EventEmitter {
     });
     this.sessionController = new HumanSessionController({
       getConfig: () => this.config,
-      invokeNt: (cmd, payload, positionalArgs) => this.invokeNt(cmd, payload, positionalArgs),
+      invokeNt: (cmd, payload, positionalArgs, invokeOptions) =>
+        this.invokeNt(cmd, payload, positionalArgs, invokeOptions),
       canInvokeRenderer: () => Boolean(this.rendererIpc._canInvokeRenderer(this.activeWebContents)),
       invokeRendererCommand: (action, payload, timeoutMs) =>
         this.rendererIpc._invokeRendererCommand(action, payload, timeoutMs),
